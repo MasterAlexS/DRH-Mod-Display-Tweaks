@@ -1,0 +1,11 @@
+{
+  "id": "display_tweaks",
+  "name": "Display Tweaks",
+  "description": "Fullscreen/Borderless/Windowed, Aspect Ratio filter, custom Resolutions, Adaptive FOV, and Render Scale.",
+  "version": "1.0.0",
+  "author": "MasterAlexS",
+  "api": "1.6.0",
+  "entry": "Main",
+  "uses": ["extends"],
+  "drh": "16-19"
+}

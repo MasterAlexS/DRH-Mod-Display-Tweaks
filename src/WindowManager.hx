@@ -1,0 +1,314 @@
+package mods.display_tweaks;
+
+import facade.DBFacade;
+import lime.ui.Window;
+import openfl.display.Stage;
+import openfl.display.StageDisplayState;
+import openfl.events.Event;
+import openfl.events.FullScreenEvent;
+import openfl.events.KeyboardEvent;
+
+class WindowManager {
+	static inline final KEY_F11:UInt = 122;
+	static inline final KEY_ENTER:UInt = 13;
+
+	var facade:DBFacade;
+	var stage:Stage;
+	var settings:SettingsManager;
+
+	var lastNonFullscreenMode:String = "windowed";
+	var altEnterDown:Bool = false;
+	var f11Down:Bool = false;
+	var applyingMode:Bool = false;
+
+	var appliedMode:String = "";
+	var appliedW:Int = 0;
+	var appliedH:Int = 0;
+
+	var verifyPending:Bool = false;
+	var expectBorderless:Bool = false;
+	var expectX:Int = 0;
+	var expectY:Int = 0;
+	var expectW:Int = 0;
+	var expectH:Int = 0;
+
+	public function new(facade:DBFacade, settings:SettingsManager) {
+		this.facade = facade;
+		this.stage = facade.stageRef;
+		this.settings = settings;
+
+		var initMode = settings.getDisplayMode();
+		if (initMode != "fullscreen") {
+			lastNonFullscreenMode = initMode;
+		}
+
+		// High capture priority (2000) runs before DBFacade (0), ModContext (1000), and DRH-Mod-API (1001)
+		stage.addEventListener(KeyboardEvent.KEY_DOWN, onCaptureKeyDown, true, 2000);
+		stage.addEventListener(KeyboardEvent.KEY_UP, onCaptureKeyUp, true, 2000);
+		stage.addEventListener(Event.DEACTIVATE, onStageDeactivate);
+		stage.addEventListener(FullScreenEvent.FULL_SCREEN, onExternalFullScreen);
+	}
+
+	function onStageDeactivate(_:Event):Void {
+		altEnterDown = false;
+		f11Down = false;
+	}
+
+	function onExternalFullScreen(e:FullScreenEvent):Void {
+		if (applyingMode) {
+			return;
+		}
+		var currentMode = settings.getDisplayMode();
+		if (e.fullScreen && currentMode != "fullscreen") {
+			lastNonFullscreenMode = currentMode;
+			settings.setDisplayMode("fullscreen");
+		} else if (!e.fullScreen && currentMode == "fullscreen") {
+			settings.setDisplayMode(lastNonFullscreenMode);
+		}
+	}
+
+	function onCaptureKeyUp(e:KeyboardEvent):Void {
+		if (e.keyCode == KEY_ENTER) {
+			altEnterDown = false;
+		} else if (e.keyCode == KEY_F11) {
+			f11Down = false;
+		}
+	}
+
+	function onCaptureKeyDown(e:KeyboardEvent):Void {
+		if (e.keyCode == KEY_F11 && !e.ctrlKey && !e.shiftKey) {
+			e.stopImmediatePropagation();
+			e.preventDefault();
+			if (!f11Down) {
+				f11Down = true;
+				toggleFullscreen();
+			}
+			return;
+		}
+
+		if (e.keyCode == KEY_ENTER && e.altKey && !e.ctrlKey && !e.shiftKey) {
+			e.stopImmediatePropagation();
+			e.preventDefault();
+			if (!altEnterDown) {
+				altEnterDown = true;
+				toggleFullscreen();
+			}
+		}
+	}
+
+	function toggleFullscreen():Void {
+		var currentMode = settings.getDisplayMode();
+		if (currentMode == "fullscreen") {
+			settings.setDisplayMode(lastNonFullscreenMode);
+		} else {
+			lastNonFullscreenMode = currentMode;
+			settings.setDisplayMode("fullscreen");
+		}
+	}
+
+	public function applyWindowMode(mode:String, targetW:Int, targetH:Int, force:Bool = false):Void {
+		if (stage == null) {
+			return;
+		}
+		var win:Window = stage.window;
+		if (win == null) {
+			return;
+		}
+
+		if (mode != "fullscreen") {
+			lastNonFullscreenMode = mode;
+		}
+
+		if (!force && appliedMode == mode && appliedW == targetW && appliedH == targetH) {
+			if (mode == "fullscreen" && win.fullscreen && !win.borderless) {
+				return;
+			}
+			if (mode == "borderless" && !win.fullscreen && win.borderless) {
+				return;
+			}
+			if (mode == "windowed" && !win.fullscreen && !win.borderless && win.width == targetW && win.height == targetH) {
+				return;
+			}
+		}
+
+		clearPendingVerify();
+		applyingMode = true;
+
+		var desk = getDesktopBounds(win);
+
+		if (mode == "fullscreen") {
+			// Desktop fullscreen preserves exact monitor EDID timing, supports all aspect ratios
+			// cleanly without GPU stretch, and avoids slow black-screen mode switches.
+			if (win.borderless) {
+				win.borderless = false;
+			}
+			if (win.maximized) {
+				win.maximized = false;
+			}
+			if (stage.displayState != StageDisplayState.FULL_SCREEN_INTERACTIVE) {
+				stage.displayState = StageDisplayState.FULL_SCREEN_INTERACTIVE;
+			}
+			if (!win.fullscreen) {
+				win.fullscreen = true;
+			}
+		} else if (mode == "borderless") {
+			if (stage.displayState != StageDisplayState.NORMAL) {
+				stage.displayState = StageDisplayState.NORMAL;
+			}
+			if (win.fullscreen) {
+				win.fullscreen = false;
+			}
+			if (win.maximized) {
+				win.maximized = false;
+			}
+			if (!win.borderless) {
+				win.borderless = true;
+			}
+			if (win.width != desk.width || win.height != desk.height) {
+				win.resize(desk.width, desk.height);
+			}
+			if (win.x != desk.x || win.y != desk.y) {
+				win.move(desk.x, desk.y);
+			}
+			armPendingVerify(true, desk.x, desk.y, desk.width, desk.height);
+		} else {
+			// Windowed mode: cleanly leave fullscreen & borderless before sizing/positioning.
+			var wasFullscreenOrBorderless = win.fullscreen || win.borderless || stage.displayState != StageDisplayState.NORMAL;
+			if (stage.displayState != StageDisplayState.NORMAL) {
+				stage.displayState = StageDisplayState.NORMAL;
+			}
+			if (win.fullscreen) {
+				win.fullscreen = false;
+			}
+			if (win.borderless) {
+				win.borderless = false;
+			}
+			// Only unmaximize if currently maximized; calling SDL_RestoreWindow unconditionally overrides geometry on Windows.
+			if (win.maximized) {
+				win.maximized = false;
+			}
+
+			var clamped = clampWindowedSize(targetW, targetH, desk.width, desk.height);
+			var winW = clamped.width;
+			var winH = clamped.height;
+
+			var posX = desk.x + Math.round((desk.width - winW) * 0.5);
+			var posY = desk.y + Math.round((desk.height - winH) * 0.5);
+			// SDL positions client area (top excluding OS titlebar); ensure at least 32px clearance so titlebar stays draggable.
+			if (posY < desk.y + 32) {
+				posY = desk.y + 32;
+			}
+
+			if (win.width != winW || win.height != winH) {
+				win.resize(winW, winH);
+			}
+			win.move(posX, posY);
+
+			if (wasFullscreenOrBorderless || win.width != winW || win.height != winH) {
+				armPendingVerify(false, posX, posY, winW, winH);
+			}
+		}
+
+		appliedMode = mode;
+		appliedW = targetW;
+		appliedH = targetH;
+		applyingMode = false;
+	}
+
+	function getDesktopBounds(win:Window):{x:Int, y:Int, width:Int, height:Int} {
+		var disp = win.display;
+		if (disp != null) {
+			if (disp.bounds != null && disp.bounds.width > 0 && disp.bounds.height > 0) {
+				return {
+					x: Std.int(disp.bounds.x),
+					y: Std.int(disp.bounds.y),
+					width: Std.int(disp.bounds.width),
+					height: Std.int(disp.bounds.height)
+				};
+			}
+			if (disp.currentMode != null && disp.currentMode.width > 0 && disp.currentMode.height > 0) {
+				return {
+					x: 0,
+					y: 0,
+					width: disp.currentMode.width,
+					height: disp.currentMode.height
+				};
+			}
+		}
+		return {x: 0, y: 0, width: 1920, height: 1080};
+	}
+
+	function clampWindowedSize(targetW:Int, targetH:Int, deskW:Int, deskH:Int):{width:Int, height:Int} {
+		var w = targetW > 64 ? targetW : 64;
+		var h = targetH > 64 ? targetH : 64;
+		// Reserve minimal vertical headroom if window matches desktop height so titlebar stays visible
+		var usableH = deskH > 200 ? deskH - 40 : deskH;
+		if (w <= deskW && h <= deskH) {
+			return {width: w, height: h};
+		}
+		var scale = Math.min(deskW / w, usableH / h);
+		var clampedW = Math.round(w * scale);
+		var clampedH = Math.round(h * scale);
+		if (clampedW < 320) clampedW = 320;
+		if (clampedH < 240) clampedH = 240;
+		return {width: clampedW, height: clampedH};
+	}
+
+	function armPendingVerify(borderless:Bool, x:Int, y:Int, w:Int, h:Int):Void {
+		expectBorderless = borderless;
+		expectX = x;
+		expectY = y;
+		expectW = w;
+		expectH = h;
+		if (!verifyPending && stage != null) {
+			verifyPending = true;
+			stage.addEventListener(Event.ENTER_FRAME, onVerifyWindowGeometry, false, 15000);
+		}
+	}
+
+	function clearPendingVerify():Void {
+		if (verifyPending && stage != null) {
+			verifyPending = false;
+			stage.removeEventListener(Event.ENTER_FRAME, onVerifyWindowGeometry);
+		}
+	}
+
+	function onVerifyWindowGeometry(_:Event):Void {
+		clearPendingVerify();
+		if (stage == null || stage.window == null) {
+			return;
+		}
+		var win = stage.window;
+		var mode = settings.getDisplayMode();
+		if (mode == "fullscreen") {
+			return;
+		}
+		applyingMode = true;
+		if (win.maximized) {
+			win.maximized = false;
+		}
+		if (win.borderless != expectBorderless) {
+			win.borderless = expectBorderless;
+		}
+		if (win.width != expectW || win.height != expectH) {
+			win.resize(expectW, expectH);
+		}
+		if (win.x != expectX || win.y != expectY) {
+			win.move(expectX, expectY);
+		}
+		applyingMode = false;
+	}
+
+	public function destroy():Void {
+		clearPendingVerify();
+		if (stage != null) {
+			stage.removeEventListener(KeyboardEvent.KEY_DOWN, onCaptureKeyDown, true);
+			stage.removeEventListener(KeyboardEvent.KEY_UP, onCaptureKeyUp, true);
+			stage.removeEventListener(Event.DEACTIVATE, onStageDeactivate);
+			stage.removeEventListener(FullScreenEvent.FULL_SCREEN, onExternalFullScreen);
+		}
+		facade = null;
+		stage = null;
+		settings = null;
+	}
+}
