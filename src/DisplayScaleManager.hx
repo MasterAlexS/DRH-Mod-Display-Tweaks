@@ -104,7 +104,7 @@ class DisplayScaleManager {
 	var currentRenderScale:Float = 1.0;
 	var currentResFactorX:Float = 1.0;
 	var currentResFactorY:Float = 1.0;
-	var currentDisplayMode:String = "borderless";
+	var currentDisplayMode:String = "default";
 	var cachedWorldFilterRes:Float = 1.0;
 	var cachedNeedWatch:Bool = false;
 
@@ -179,7 +179,7 @@ class DisplayScaleManager {
 	}
 
 	public function apply():Void {
-		if (stage == null || facade == null) {
+		if (stage == null || stage.window == null || facade == null) {
 			return;
 		}
 
@@ -390,7 +390,7 @@ class DisplayScaleManager {
 
 	function syncStage3D(st:Starling, vpX:Int, vpY:Int, vpW:Int, vpH:Int, resFactorX:Float, resFactorY:Float):Void {
 		var stage3D = st.stage3D;
-		if (stage3D == null) {
+		if (stage == null || stage.window == null || stage3D == null) {
 			return;
 		}
 		if (cachedStage3D != stage3D) {
@@ -1355,12 +1355,12 @@ class DisplayScaleManager {
 			}
 			if (st != null) {
 				st.viewPort = new Rectangle(x, y, w, h);
-				if (st.stage3D != null) {
+				if (stage.window != null && st.stage3D != null) {
 					st.stage3D.x = x;
 					st.stage3D.y = y;
-					if (st.stage3D.context3D != null && w >= 64 && h >= 64) {
+					if (st.stage3D.context3D != null && st.contextValid && w >= 64 && h >= 64) {
 						try {
-							var dpr = stage.window != null && stage.window.scale > 0 ? stage.window.scale : 1.0;
+							var dpr = stage.window.scale > 0 ? stage.window.scale : 1.0;
 							var rw = Math.round(w * dpr);
 							var rh = Math.round(h * dpr);
 							st.stage3D.context3D.configureBackBuffer(rw, rh, st.antiAliasing, true, false);

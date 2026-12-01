@@ -20,6 +20,15 @@ class WindowManager {
 	var altEnterDown:Bool = false;
 	var f11Down:Bool = false;
 	var applyingMode:Bool = false;
+	var useFullscreenForBorderless:Bool = false;
+	var expectOsFullscreen:Bool = false;
+
+	var initialFullscreen:Bool = false;
+	var initialBorderless:Bool = false;
+	var initialX:Int = 0;
+	var initialY:Int = 0;
+	var initialW:Int = 1920;
+	var initialH:Int = 1080;
 
 	var appliedMode:String = "";
 	var appliedW:Int = 0;
@@ -36,15 +45,32 @@ class WindowManager {
 		this.facade = facade;
 		this.stage = facade.stageRef;
 		this.settings = settings;
+		useFullscreenForBorderless = Sys.systemName() == "Linux";
 
-		var initMode = settings.getDisplayMode();
-		if (initMode != "fullscreen") {
-			lastNonFullscreenMode = initMode;
+		var win = stage != null ? stage.window : null;
+		if (win != null) {
+			initialFullscreen = win.fullscreen || stage.displayState != StageDisplayState.NORMAL;
+			initialBorderless = win.borderless;
+			initialX = win.x;
+			initialY = win.y;
+			initialW = win.width > 0 ? win.width : 1920;
+			initialH = win.height > 0 ? win.height : 1080;
+			expectOsFullscreen = initialFullscreen;
 		}
 
-		// High capture priority (2000) runs before DBFacade (0), ModContext (1000), and DRH-Mod-API (1001)
-		stage.addEventListener(KeyboardEvent.KEY_DOWN, onCaptureKeyDown, true, 2000);
-		stage.addEventListener(KeyboardEvent.KEY_UP, onCaptureKeyUp, true, 2000);
+		var initMode = settings.getDisplayMode();
+		if (initMode != "fullscreen" && initMode != "default") {
+			lastNonFullscreenMode = initMode;
+		} else if (initMode == "default") {
+			appliedMode = "default";
+		}
+
+		// High priority (2000) runs before DBFacade (0), ModContext (1000), and DRH-Mod-API (1001).
+		// Register both capture (child focus such as hiddenFocusText) and target/bubble (when stage has focus).
+		stage.addEventListener(KeyboardEvent.KEY_DOWN, onKeyDown, true, 2000);
+		stage.addEventListener(KeyboardEvent.KEY_DOWN, onKeyDown, false, 2000);
+		stage.addEventListener(KeyboardEvent.KEY_UP, onKeyUp, true, 2000);
+		stage.addEventListener(KeyboardEvent.KEY_UP, onKeyUp, false, 2000);
 		stage.addEventListener(Event.DEACTIVATE, onStageDeactivate);
 		stage.addEventListener(FullScreenEvent.FULL_SCREEN, onExternalFullScreen);
 	}
@@ -59,15 +85,21 @@ class WindowManager {
 			return;
 		}
 		var currentMode = settings.getDisplayMode();
-		if (e.fullScreen && currentMode != "fullscreen") {
-			lastNonFullscreenMode = currentMode;
+		var modeUsesOsFullscreen = currentMode == "fullscreen" || (currentMode == "borderless" && useFullscreenForBorderless);
+		if (e.fullScreen) {
+			if (modeUsesOsFullscreen || (currentMode == "default" && initialFullscreen)) {
+				return;
+			}
+			if (currentMode != "default") {
+				lastNonFullscreenMode = currentMode;
+			}
 			settings.setDisplayMode("fullscreen");
-		} else if (!e.fullScreen && currentMode == "fullscreen") {
+		} else if (modeUsesOsFullscreen) {
 			settings.setDisplayMode(lastNonFullscreenMode);
 		}
 	}
 
-	function onCaptureKeyUp(e:KeyboardEvent):Void {
+	function onKeyUp(e:KeyboardEvent):Void {
 		if (e.keyCode == KEY_ENTER) {
 			altEnterDown = false;
 		} else if (e.keyCode == KEY_F11) {
@@ -75,7 +107,7 @@ class WindowManager {
 		}
 	}
 
-	function onCaptureKeyDown(e:KeyboardEvent):Void {
+	function onKeyDown(e:KeyboardEvent):Void {
 		if (e.keyCode == KEY_F11 && !e.ctrlKey && !e.shiftKey) {
 			e.stopImmediatePropagation();
 			e.preventDefault();
@@ -98,11 +130,38 @@ class WindowManager {
 
 	function toggleFullscreen():Void {
 		var currentMode = settings.getDisplayMode();
-		if (currentMode == "fullscreen") {
+		var win = stage != null ? stage.window : null;
+		var inOsFullscreen = currentMode == "fullscreen"
+			|| ((currentMode == "default" || (currentMode == "borderless" && useFullscreenForBorderless))
+				&& win != null && win.fullscreen);
+		if (currentMode == "borderless") {
+			lastNonFullscreenMode = "borderless";
+			settings.setDisplayMode("fullscreen");
+		} else if (inOsFullscreen) {
 			settings.setDisplayMode(lastNonFullscreenMode);
 		} else {
-			lastNonFullscreenMode = currentMode;
+			if (currentMode != "default") {
+				lastNonFullscreenMode = currentMode;
+			}
 			settings.setDisplayMode("fullscreen");
+		}
+	}
+
+	inline function enterDesktopFullscreen(win:Window):Void {
+		// Desktop fullscreen preserves exact monitor EDID timing, supports all aspect ratios
+		// cleanly without GPU stretch, and avoids slow black-screen mode switches.
+		expectOsFullscreen = true;
+		if (win.borderless) {
+			win.borderless = false;
+		}
+		if (win.maximized) {
+			win.maximized = false;
+		}
+		if (stage.displayState != StageDisplayState.FULL_SCREEN_INTERACTIVE) {
+			stage.displayState = StageDisplayState.FULL_SCREEN_INTERACTIVE;
+		}
+		if (!win.fullscreen) {
+			win.fullscreen = true;
 		}
 	}
 
@@ -115,15 +174,17 @@ class WindowManager {
 			return;
 		}
 
-		if (mode != "fullscreen") {
+		if (mode != "fullscreen" && mode != "default") {
 			lastNonFullscreenMode = mode;
 		}
 
+		var useDesktopFs = mode == "fullscreen" || (mode == "borderless" && useFullscreenForBorderless) || (mode == "default" && initialFullscreen);
+
 		if (!force && appliedMode == mode && appliedW == targetW && appliedH == targetH) {
-			if (mode == "fullscreen" && win.fullscreen && !win.borderless) {
+			if (useDesktopFs && win.fullscreen && !win.borderless) {
 				return;
 			}
-			if (mode == "borderless" && !win.fullscreen && win.borderless) {
+			if (mode == "borderless" && !useFullscreenForBorderless && !win.fullscreen && win.borderless) {
 				return;
 			}
 			if (mode == "windowed" && !win.fullscreen && !win.borderless && win.width == targetW && win.height == targetH) {
@@ -136,22 +197,34 @@ class WindowManager {
 
 		var desk = getDesktopBounds(win);
 
-		if (mode == "fullscreen") {
-			// Desktop fullscreen preserves exact monitor EDID timing, supports all aspect ratios
-			// cleanly without GPU stretch, and avoids slow black-screen mode switches.
-			if (win.borderless) {
-				win.borderless = false;
+		if (mode == "default") {
+			if (initialFullscreen) {
+				enterDesktopFullscreen(win);
+			} else {
+				expectOsFullscreen = false;
+				if (stage.displayState != StageDisplayState.NORMAL) {
+					stage.displayState = StageDisplayState.NORMAL;
+				}
+				if (win.fullscreen) {
+					win.fullscreen = false;
+				}
+				if (win.maximized) {
+					win.maximized = false;
+				}
+				if (win.borderless != initialBorderless) {
+					win.borderless = initialBorderless;
+				}
+				if (win.width != initialW || win.height != initialH) {
+					win.resize(initialW, initialH);
+				}
+				if (win.x != initialX || win.y != initialY) {
+					win.move(initialX, initialY);
+				}
 			}
-			if (win.maximized) {
-				win.maximized = false;
-			}
-			if (stage.displayState != StageDisplayState.FULL_SCREEN_INTERACTIVE) {
-				stage.displayState = StageDisplayState.FULL_SCREEN_INTERACTIVE;
-			}
-			if (!win.fullscreen) {
-				win.fullscreen = true;
-			}
+		} else if (mode == "fullscreen" || (mode == "borderless" && useFullscreenForBorderless)) {
+			enterDesktopFullscreen(win);
 		} else if (mode == "borderless") {
+			expectOsFullscreen = false;
 			if (stage.displayState != StageDisplayState.NORMAL) {
 				stage.displayState = StageDisplayState.NORMAL;
 			}
@@ -172,6 +245,7 @@ class WindowManager {
 			}
 			armPendingVerify(true, desk.x, desk.y, desk.width, desk.height);
 		} else {
+			expectOsFullscreen = false;
 			// Windowed mode: cleanly leave fullscreen & borderless before sizing/positioning.
 			var wasFullscreenOrBorderless = win.fullscreen || win.borderless || stage.displayState != StageDisplayState.NORMAL;
 			if (stage.displayState != StageDisplayState.NORMAL) {
@@ -280,7 +354,7 @@ class WindowManager {
 		}
 		var win = stage.window;
 		var mode = settings.getDisplayMode();
-		if (mode == "fullscreen") {
+		if (mode == "fullscreen" || mode == "default" || (mode == "borderless" && useFullscreenForBorderless)) {
 			return;
 		}
 		applyingMode = true;
@@ -302,8 +376,10 @@ class WindowManager {
 	public function destroy():Void {
 		clearPendingVerify();
 		if (stage != null) {
-			stage.removeEventListener(KeyboardEvent.KEY_DOWN, onCaptureKeyDown, true);
-			stage.removeEventListener(KeyboardEvent.KEY_UP, onCaptureKeyUp, true);
+			stage.removeEventListener(KeyboardEvent.KEY_DOWN, onKeyDown, true);
+			stage.removeEventListener(KeyboardEvent.KEY_DOWN, onKeyDown, false);
+			stage.removeEventListener(KeyboardEvent.KEY_UP, onKeyUp, true);
+			stage.removeEventListener(KeyboardEvent.KEY_UP, onKeyUp, false);
 			stage.removeEventListener(Event.DEACTIVATE, onStageDeactivate);
 			stage.removeEventListener(FullScreenEvent.FULL_SCREEN, onExternalFullScreen);
 		}

@@ -35,7 +35,7 @@ class Main extends Mod {
 		windowManager = new WindowManager(facade, settingsManager);
 		scaleManager = new DisplayScaleManager(facade, settingsManager, logWarning);
 
-		applyNow(true);
+		applyNow(settingsManager.getDisplayMode() != "default");
 
 		// Run one extra alignment pass after Starling finishes root/context initialization on boot.
 		deferredReadyFrames = 2;
@@ -100,7 +100,7 @@ class Main extends Mod {
 
 	function logWarning(msg:String):Void {
 		if (context != null) {
-			context.log("display_tweaks: " + msg);
+			context.log(msg);
 		}
 	}
 
