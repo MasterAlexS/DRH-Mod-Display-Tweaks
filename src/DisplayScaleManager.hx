@@ -2,11 +2,21 @@ package mods.display_tweaks;
 
 import brain.clock.GameClock;
 import brain.workLoop.Task;
+import distributedObjects.DistributedDungeonFloor;
+import dungeon.DungeonFloorFactory;
 import dungeon.Tile;
+import dungeon.TileFactory;
 import dungeon.TileGrid;
 import facade.DBFacade;
+import generatedCode.DungeonTileUsage;
+import openfl.Vector;
 import openfl.display.Bitmap;
+import openfl.display.BitmapData;
 import openfl.display.DisplayObject;
+import openfl.display.DisplayObjectContainer;
+import openfl.display.Graphics;
+import openfl.display.MovieClip;
+import openfl.display.OpenGLRenderer;
 import openfl.display.Shape;
 import openfl.display.Sprite;
 import openfl.display.Stage;
@@ -14,12 +24,18 @@ import openfl.display.Stage3D;
 import openfl.display3D.Context3D;
 import openfl.display3D.VertexBuffer3D;
 import openfl.events.Event;
+import openfl.events.RenderEvent;
+import openfl.geom.ColorTransform;
+import openfl.geom.Matrix;
 import openfl.geom.Rectangle;
+import openfl.text.TextField;
 import starling.core.Starling;
 import starling.display.DisplayObject as StarlingDisplayObject;
 import starling.display.DisplayObjectContainer as StarlingContainer;
+import starling.display.Quad;
 import starling.display.Sprite as StarlingSprite;
 import starling.events.Event as StarlingEvent;
+import starling.filters.ColorMatrixFilter;
 import starling.filters.FragmentFilter;
 import starling.rendering.BatchProcessor;
 import starling.rendering.Painter;
@@ -47,11 +63,11 @@ class DisplayScaleManager {
 	var stage:Stage;
 	var settings:SettingsManager;
 	var logFn:String->Void;
+	var hudAnchor:HudAnchorManager = new HudAnchorManager();
 
 	var cachedStarling:Starling;
 	var cachedStage3D:Stage3D;
 	var cachedWorld:StarlingDisplayObject;
-	var cachedWorldResolved:Bool = false;
 	var cachedLetterbox:DisplayObject;
 
 	// NativeOverlay isolation: Starling.onEnterFrame overwrites _nativeOverlay (which DRH swaps onto scalingRoot).
@@ -65,16 +81,18 @@ class DisplayScaleManager {
 	var tempMoveLayers:Array<StarlingDisplayObject> = [];
 	var cachedStarRootCount:Int = -1;
 
-	// World-only Render Scale container & filter (keeps StarlingHud and Flash UI crisp at native resolution).
+	// World-only Render Scale & Upscaler container + filter (keeps StarlingHud and Flash UI crisp at native resolution).
 	var customWorld:WorldContainerSprite;
-	var worldFilter:FragmentFilter;
+	var worldFilter:WorldUpscaleFilter;
+	var activeDeathColorMatrix:Null<Array<Float>> = null;
 	var renderListenerStarling:Starling;
 
 	// Guards OpenFL Context3D.__contextState.renderToTexture against child FilterHelper allocations while worldRTT is active.
+	static var sCachedCtx3D:Context3D;
+	static var sCachedCtxState:Dynamic;
+	static var sCachedState:Dynamic;
 	var hookedPainter:Painter;
 	var painterBatchHooks:Array<{ field:String, bp:BatchProcessor, orig:Dynamic, wrapped:Dynamic }> = [];
-	var cachedCtx3D:Context3D;
-	var cachedCtxState:Dynamic;
 
 	// Opaque black stage framing overlay masking out-of-bounds artwork around boxRect (or 16:9 viewport in Standard).
 	var letterboxOverlay:Shape;
@@ -85,9 +103,33 @@ class DisplayScaleManager {
 	var lastLbW:Int = -1;
 	var lastLbH:Int = -1;
 
+	// Offscreen GPU FBO resolution scaling for Flash scalingRoot in Fullscreen/Borderless.
+	var flashResActive:Bool = false;
+	var flashResPre:Sprite;
+	var flashResBitmap:Bitmap;
+	var flashResTarget:BitmapData;
+	var flashResRenderer:OpenGLRenderer;
+	var flashResW:Int = 0;
+	var flashResH:Int = 0;
+	var targetLbX:Int = 0;
+	var targetLbY:Int = 0;
+	var targetLbW:Int = 1920;
+	var targetLbH:Int = 1080;
+	var flashResHiddenRoot:Bool = false;
+
 	// Side artwork (left.jpg / right.jpg from DBFacade.loadBackground) cached from scalingRoot.
 	var sideArtObjects:Array<DisplayObject> = [];
 	var cachedFlashRootCount:Int = -1;
+
+	// SceneGraphComponent.mFadeSprite (layer 100) and LetterboxEffect.mRectSprite (layer 100) Extended View state.
+	var lastFadeSprite:Dynamic = null;
+	var lastFadeX:Float = 0.0;
+	var lastFadeY:Float = 0.0;
+	var lastFadeW:Float = -1.0;
+	var lastFadeH:Float = -1.0;
+	var lastCutsceneLb:Dynamic = null;
+	var lastCutsceneLbW:Int = -1;
+	var lastCutsceneLbH:Int = -1;
 
 	// Preallocated FloatVector (20 floats: x,y,z,u,v * 4) created via Type.resolveClass for cppia compatibility.
 	var quadVerts:Dynamic;
@@ -99,14 +141,28 @@ class DisplayScaleManager {
 	var targetRootScaleY:Float = 1;
 	var targetWorldOffX:Float = 0;
 	var targetWorldOffY:Float = 0;
+	var currentStarW:Int = 1920;
+	var currentStarH:Int = 1080;
 	var currentNeedExpand:Bool = false;
 	var currentViewOption:String = "standard";
+	var currentKeepSideArt:Bool = true;
+	var currentHudScale:Float = 1.0;
+	var currentHudSpreadRatio:Float = 0.0;
 	var currentRenderScale:Float = 1.0;
+	var currentUpscalerMode:String = "off";
+	var currentFilterSharpness:Float = 80.0;
 	var currentResFactorX:Float = 1.0;
 	var currentResFactorY:Float = 1.0;
 	var currentDisplayMode:String = "default";
 	var cachedWorldFilterRes:Float = 1.0;
 	var cachedNeedWatch:Bool = false;
+	var targetVpX:Int = 0;
+	var targetVpY:Int = 0;
+	var targetVpW:Int = 1920;
+	var targetVpH:Int = 1080;
+	var textNormalizeScheduled:Bool = false;
+	var textAddedHooked:Bool = false;
+	var hookedScalingRoot:DisplayObjectContainer = null;
 
 	// Adaptive fallback hooks (active only if _nativeOverlay isolation wasn't applied) + RunState sync.
 	var adaptiveFallbackActive:Bool = false;
@@ -116,6 +172,9 @@ class DisplayScaleManager {
 	var extraVisibleTiles:Array<Tile> = [];
 	var nextExtraTiles:Array<Tile> = [];
 	var nonNullTiles:Array<Tile> = [];
+	var attemptedFillerCells:Map<String, Bool> = new Map();
+	var outerFillerTiles:Map<String, Tile> = new Map();
+	var outerFillerList:Array<Tile> = [];
 	var cachedFloor:Dynamic;
 	var cachedTileGrid:TileGrid;
 	var cachedTilesVec:Dynamic;
@@ -156,7 +215,7 @@ class DisplayScaleManager {
 			]);
 		}
 
-		// Negative priority runs strictly AFTER Facade.updateScaling (0)
+		// Negative priority runs strictly AFTER Facade.updateScaling (0) and SceneGraphManager.onResize (0)
 		stage.addEventListener(Event.RESIZE, onStageResize, false, -100);
 	}
 
@@ -175,6 +234,7 @@ class DisplayScaleManager {
 		customQuadActive = false;
 		lastQuadW = -1;
 		lastQuadH = -1;
+		disposeFlashResTarget();
 		apply();
 	}
 
@@ -194,20 +254,26 @@ class DisplayScaleManager {
 		var resW = settings.getResolutionWidth();
 		var resH = settings.getResolutionHeight();
 		var viewOption = settings.getViewOption();
-		var renderScale = settings.getRenderScale();
+		var renderScale = settings.getEffectiveRenderScale();
 		currentViewOption = viewOption;
+		currentKeepSideArt = settings.getKeepSideArt();
+		currentHudScale = settings.getHudScale();
+		currentHudSpreadRatio = settings.getHudUltrawideSpread();
 		currentRenderScale = renderScale;
+		currentUpscalerMode = settings.getUpscalerMode();
+		currentFilterSharpness = settings.getFilterSharpness();
 		currentDisplayMode = displayMode;
+		var isFullCanvas = (displayMode == "fullscreen" || displayMode == "borderless");
 
 		// 1. Determine the outer active canvas box inside stageW x stageH.
-		// In Fullscreen + Stretch, fill the full monitor surface edge-to-edge (zero black bars)
+		// In Fullscreen/Borderless + Stretch, fill the full monitor surface edge-to-edge (zero black bars)
 		// and stretch the targetAspect canvas inside it.
 		var boxX:Int = 0;
 		var boxY:Int = 0;
 		var boxW:Int = stageW;
 		var boxH:Int = stageH;
 
-		if (displayMode == "fullscreen" && viewOption != "stretch" && targetAspect > 0) {
+		if (isFullCanvas && viewOption != "stretch" && targetAspect > 0) {
 			var stageAspect = stageW / stageH;
 			if (Math.abs(stageAspect - targetAspect) > 0.002) {
 				if (stageAspect > targetAspect) {
@@ -269,7 +335,7 @@ class DisplayScaleManager {
 			vpY = boxY;
 			vpW = boxW;
 			vpH = boxH;
-			if (displayMode == "fullscreen" && targetAspect > 0) {
+			if (isFullCanvas && targetAspect > 0) {
 				var designAspect = DESIGN_W / DESIGN_H;
 				if (Math.abs(targetAspect - designAspect) > 0.002) {
 					if (targetAspect > designAspect) {
@@ -312,20 +378,28 @@ class DisplayScaleManager {
 			rootScaleY = vpH / DESIGN_H;
 		}
 
+		var dpr = stage.window != null && stage.window.scale > 0 ? stage.window.scale : 1.0;
 		targetRootX = rootX;
 		targetRootY = rootY;
 		targetRootScaleX = rootScaleX;
 		targetRootScaleY = rootScaleY;
 		targetWorldOffX = worldOffX;
 		targetWorldOffY = worldOffY;
+		currentStarW = starW;
+		currentStarH = starH;
 		currentNeedExpand = needExpand;
-		currentResFactorX = (displayMode == "fullscreen" && boxW > 0) ? (resW / boxW) : 1.0;
-		currentResFactorY = (displayMode == "fullscreen" && boxH > 0) ? (resH / boxH) : 1.0;
-		cachedWorldFilterRes = computeWorldFilterResolution();
-		cachedNeedWatch = needExpand || isWorldScaleActive();
+		currentResFactorX = (isFullCanvas && boxW > 0) ? (resW / (boxW * dpr)) : 1.0;
+		currentResFactorY = (isFullCanvas && boxH > 0) ? (resH / (boxH * dpr)) : 1.0;
+		// Watch Town <-> RunState transitions in all display modes so black stage color and death-filter sync always activate cleanly.
+		cachedNeedWatch = true;
 		lastTileVrX = Math.NaN;
+		targetVpX = vpX;
+		targetVpY = vpY;
+		targetVpW = vpW;
+		targetVpH = vpH;
+		cachedWorldFilterRes = computeWorldFilterResolution();
 
-		// 3. Apply Flash scalingRoot transform.
+		// 3. Apply Flash scalingRoot transform, facade.mViewScale, & full-screen modal curtain.
 		var root = facade.scalingRoot;
 		if (root != null) {
 			if (root.x != rootX) root.x = rootX;
@@ -333,9 +407,37 @@ class DisplayScaleManager {
 			if (root.scaleX != rootScaleX) root.scaleX = rootScaleX;
 			if (root.scaleY != rootScaleY) root.scaleY = rootScaleY;
 		}
+		@:privateAccess facade.mViewScale = Math.min(rootScaleX, rootScaleY);
+		syncPopupCurtain(starW, starH);
+		ensureTextOffsetHook();
+		if (Math.abs(rootScaleX - 1.0) > 0.001 || Math.abs(rootScaleY - 1.0) > 0.001) {
+			scheduleTextNormalize();
+		}
+		syncFadeSprite(starW, starH);
+		syncCutsceneLetterbox(starW, starH);
 
-		// Mask everything outside the active canvas (prevents off-stage UI / left.jpg bleed in Adaptive/Stretch or narrower Aspect Ratio and eliminates white alpha=0 bars).
-		updateStageLetterbox(stageW, stageH, boxX, boxY, boxW, boxH);
+		// Mask everything outside the active canvas (prevents off-stage UI / left.jpg bleed and eliminates white alpha=0 bars).
+		var lbX = boxX;
+		var lbY = boxY;
+		var lbW = boxW;
+		var lbH = boxH;
+		if (viewOption == "standard") {
+			if (currentKeepSideArt) {
+				if (vpH >= stageH - 1 && stageW > vpW + 1) {
+					lbX = 0;
+					lbY = 0;
+					lbW = stageW;
+					lbH = stageH;
+				}
+			} else {
+				lbX = vpX;
+				lbY = vpY;
+				lbW = vpW;
+				lbH = vpH;
+			}
+		}
+		updateStageLetterbox(stageW, stageH, lbX, lbY, lbW, lbH);
+		syncFlashResScaling(isFullCanvas, dpr, lbX, lbY, lbW, lbH);
 
 		// 4. Sync Starling stage, isolate _nativeOverlay, apply Stage3D backbuffer, and configure world-only Render Scale.
 		var st = getStarling();
@@ -359,10 +461,21 @@ class DisplayScaleManager {
 			if (vpChanged) {
 				st.viewPort = new Rectangle(vpX, vpY, vpW, vpH);
 				pendingBackBufferRefresh = 2;
+				// Commit Starling's viewport immediately so next frame's updateViewPort()
+				// does not overwrite custom Stage3D resolution backbuffer sizing.
+				try {
+					@:privateAccess st.updateViewPort(true);
+				} catch (e:Dynamic) {
+					if (logFn != null) {
+						logFn("updateViewPort skipped: " + Std.string(e));
+					}
+				}
 			}
 
 			syncStage3D(st, vpX, vpY, vpW, vpH, currentResFactorX, currentResFactorY);
+			cachedWorldFilterRes = computeWorldFilterResolution();
 			syncStarlingWorldOffset(st);
+			syncFadeWash();
 			syncStarlingRenderListener(st);
 		} else {
 			setAdaptiveFallbackHooks(needExpand);
@@ -370,6 +483,138 @@ class DisplayScaleManager {
 
 		syncRunStateVisuals(true);
 		updateStateWatch(cachedNeedWatch);
+	}
+
+	function syncPopupCurtain(starW:Int, starH:Int):Void {
+		if (facade == null || facade.sceneGraphManager == null) {
+			return;
+		}
+		var curtain:Sprite = @:privateAccess facade.sceneGraphManager.mPopupCurtain;
+		if (curtain == null) {
+			return;
+		}
+		var rx = currentNeedExpand ? -targetWorldOffX : 0.0;
+		var ry = currentNeedExpand ? -targetWorldOffY : 0.0;
+		var rw = currentNeedExpand ? starW * 1.0 : DESIGN_W;
+		var rh = currentNeedExpand ? starH * 1.0 : DESIGN_H;
+		curtain.graphics.clear();
+		curtain.graphics.beginFill(0x000000);
+		curtain.graphics.drawRect(rx, ry, rw, rh);
+		curtain.graphics.endFill();
+	}
+
+	function syncFadeWash():Void {
+		if (facade == null || facade.starlingLayerManager == null) {
+			return;
+		}
+		var wash:Quad = @:privateAccess facade.starlingLayerManager.mFadeWash;
+		if (wash == null) {
+			return;
+		}
+		// StarlingLayer 34 (inScreenSpace = true) sits at Starling stage origin (0, 0), not inside mWorld.
+		var tw = currentNeedExpand ? currentStarW * 1.0 : DESIGN_W;
+		var th = currentNeedExpand ? currentStarH * 1.0 : DESIGN_H;
+		if (wash.x != 0.0) wash.x = 0.0;
+		if (wash.y != 0.0) wash.y = 0.0;
+		if (wash.width != tw) wash.width = tw;
+		if (wash.height != th) wash.height = th;
+	}
+
+	function syncTweenLayerOffset():Void {
+		if (facade == null || facade.starlingLayerManager == null) {
+			return;
+		}
+		var tweenLayer = facade.starlingLayerManager.getLayer(50);
+		if (tweenLayer == null) {
+			return;
+		}
+		// DooberView.collectedEffect places start (designLocalToGlobal) and end (hud.*Destination)
+		// in scalingRoot / StarlingHudRoot design space, which sits at (targetWorldOffX, targetWorldOffY)
+		// on Starling stage. When st.root itself is shifted (legacy branch), Layer 50 inherits it and stays at (0, 0).
+		var st = getStarling();
+		var rootShifted = (st != null && st.root != null && (Math.abs(st.root.x) > 0.01 || Math.abs(st.root.y) > 0.01));
+		var tx = rootShifted ? 0.0 : targetWorldOffX;
+		var ty = rootShifted ? 0.0 : targetWorldOffY;
+		if (tweenLayer.x != tx) tweenLayer.x = tx;
+		if (tweenLayer.y != ty) tweenLayer.y = ty;
+	}
+
+	function syncFadeSprite(starW:Int, starH:Int):Void {
+		var cls = Type.resolveClass("brain.sceneGraph.SceneGraphComponent");
+		if (cls == null) {
+			return;
+		}
+		var fadeObj:DisplayObject = Std.downcast(Reflect.field(cls, "mFadeSprite"), DisplayObject);
+		if (fadeObj == null) {
+			lastFadeSprite = null;
+			return;
+		}
+		var expand = currentNeedExpand && (starW > 1920 || starH > 1080);
+		var tx = expand ? -(starW - 1920) * 0.5 : 0.0;
+		var ty = expand ? -(starH - 1080) * 0.5 : 0.0;
+		var tw = expand ? starW * 1.0 : DESIGN_W;
+		var th = expand ? starH * 1.0 : DESIGN_H;
+		if (fadeObj == lastFadeSprite
+			&& Math.abs(fadeObj.x - tx) <= 0.5
+			&& Math.abs(fadeObj.y - ty) <= 0.5
+			&& (fadeObj.width <= 1.0 || Math.abs(fadeObj.width - tw) <= 1.0)
+			&& (fadeObj.height <= 1.0 || Math.abs(fadeObj.height - th) <= 1.0)
+			&& lastFadeX == tx && lastFadeY == ty && lastFadeW == tw && lastFadeH == th) {
+			return;
+		}
+		fadeObj.x = tx;
+		fadeObj.y = ty;
+		if (fadeObj.width > 1.0 && fadeObj.height > 1.0) {
+			fadeObj.width = tw;
+			fadeObj.height = th;
+		} else {
+			fadeObj.scaleX = tw / DESIGN_W;
+			fadeObj.scaleY = th / DESIGN_H;
+		}
+		lastFadeSprite = fadeObj;
+		lastFadeX = tx;
+		lastFadeY = ty;
+		lastFadeW = tw;
+		lastFadeH = th;
+	}
+
+	function syncCutsceneLetterbox(starW:Int, starH:Int):Void {
+		if (facade == null || facade.camera == null) {
+			return;
+		}
+		var eff:Dynamic = Reflect.field(facade.camera, "mLetterboxEffect");
+		if (eff == null) {
+			lastCutsceneLb = null;
+			return;
+		}
+		var lbObj:DisplayObject = Std.downcast(Reflect.field(eff, "mRectSprite"), DisplayObject);
+		if (lbObj == null) {
+			lastCutsceneLb = null;
+			return;
+		}
+		var expand = currentNeedExpand && (starW > 1920 || starH > 1080);
+		var targetW = expand ? starW : 1920;
+		var targetH = expand ? starH : 1080;
+		var tx = expand ? -(starW - 1920) * 0.5 : 0.0;
+		var ty = expand ? -(starH - 1080) * 0.5 : 0.0;
+		var sx = targetW / DESIGN_W;
+		var sy = targetH / DESIGN_H;
+		if (lbObj == lastCutsceneLb
+			&& lastCutsceneLbW == targetW
+			&& lastCutsceneLbH == targetH
+			&& Math.abs(lbObj.x - tx) <= 0.5
+			&& Math.abs(lbObj.y - ty) <= 0.5
+			&& Math.abs(lbObj.scaleX - sx) <= 0.001
+			&& Math.abs(lbObj.scaleY - sy) <= 0.001) {
+			return;
+		}
+		lbObj.x = tx;
+		lbObj.y = ty;
+		lbObj.scaleX = sx;
+		lbObj.scaleY = sy;
+		lastCutsceneLb = lbObj;
+		lastCutsceneLbW = targetW;
+		lastCutsceneLbH = targetH;
 	}
 
 	function uploadStage3DQuad(stage3D:Stage3D, quadW:Int, quadH:Int):Bool {
@@ -388,10 +633,10 @@ class DisplayScaleManager {
 		return true;
 	}
 
-	function syncStage3D(st:Starling, vpX:Int, vpY:Int, vpW:Int, vpH:Int, resFactorX:Float, resFactorY:Float):Void {
+	function syncStage3D(st:Starling, vpX:Int, vpY:Int, vpW:Int, vpH:Int, resFactorX:Float, resFactorY:Float):Bool {
 		var stage3D = st.stage3D;
 		if (stage == null || stage.window == null || stage3D == null) {
-			return;
+			return false;
 		}
 		if (cachedStage3D != stage3D) {
 			detachContextListener();
@@ -404,37 +649,41 @@ class DisplayScaleManager {
 
 		var context:Context3D = stage3D.context3D != null ? stage3D.context3D : st._context;
 		if (context == null) {
-			return;
+			return false;
 		}
 
 		// Keep Stage3D backbuffer independent of renderScale so StarlingHud & UI render at crisp native resolution.
+		// Context3D.configureBackBuffer multiplies width/height by window scale when wantsBestResolution=true,
+		// so pass logical (cfgW, cfgH) and compare against physical (bbW, bbH).
 		var dpr = stage.window != null && stage.window.scale > 0 ? stage.window.scale : 1.0;
 		var quadW = Math.round(vpW * dpr);
 		var quadH = Math.round(vpH * dpr);
-		var bbW = Math.round(vpW * dpr * resFactorX);
-		var bbH = Math.round(vpH * dpr * resFactorY);
+		var cfgW = Math.round(vpW * resFactorX);
+		var cfgH = Math.round(vpH * resFactorY);
 
 		var maxW = context.maxBackBufferWidth > 0 ? context.maxBackBufferWidth : 4096;
 		var maxH = context.maxBackBufferHeight > 0 ? context.maxBackBufferHeight : 4096;
-		if (bbW > maxW || bbH > maxH) {
-			var clampFactor = Math.min(maxW / bbW, maxH / bbH);
-			bbW = Math.floor(bbW * clampFactor);
-			bbH = Math.floor(bbH * clampFactor);
+		if (cfgW * dpr > maxW || cfgH * dpr > maxH) {
+			var clampFactor = Math.min(maxW / (cfgW * dpr), maxH / (cfgH * dpr));
+			cfgW = Math.floor(cfgW * clampFactor);
+			cfgH = Math.floor(cfgH * clampFactor);
 		}
-		if (bbW < 64) bbW = 64;
-		if (bbH < 64) bbH = 64;
+		if (cfgW < 64) cfgW = 64;
+		if (cfgH < 64) cfgH = 64;
+		var bbW = Std.int(cfgW * dpr);
+		var bbH = Std.int(cfgH * dpr);
 
 		var needsQuadScale = (bbW != quadW || bbH != quadH);
 		var backbufferChanged = (context.backBufferWidth != bbW || context.backBufferHeight != bbH);
 		var quadChanged = needsQuadScale && (lastQuadW != quadW || lastQuadH != quadH);
 		var quadCleared = !needsQuadScale && customQuadActive;
+		var reconfigured = false;
 
 		if (backbufferChanged || quadChanged || quadCleared) {
 			try {
-				context.configureBackBuffer(bbW, bbH, st.antiAliasing, true, false);
+				context.configureBackBuffer(cfgW, cfgH, st.antiAliasing, true, true);
+				reconfigured = true;
 				if (needsQuadScale || quadCleared) {
-					// OpenFL configureBackBuffer skips re-uploading __vertexBuffer when bbW/bbH match the previous
-					// backbuffer size (e.g., Fullscreen 32:9 Stretch -> Adaptive at 1920x540), so reset it explicitly.
 					if (uploadStage3DQuad(stage3D, quadW, quadH)) {
 						customQuadActive = needsQuadScale;
 						lastQuadW = quadW;
@@ -456,6 +705,7 @@ class DisplayScaleManager {
 		} else if (pendingBackBufferRefresh > 0 && st.painter != null) {
 			st.painter.refreshBackBufferSize(stage.contentsScaleFactor);
 		}
+		return reconfigured;
 	}
 
 	function updateStageLetterbox(stageW:Int, stageH:Int, maskX:Int, maskY:Int, maskW:Int, maskH:Int):Void {
@@ -513,6 +763,260 @@ class DisplayScaleManager {
 		g.endFill();
 	}
 
+	function disposeFlashResTarget():Void {
+		if (flashResBitmap != null) {
+			flashResBitmap.bitmapData = null;
+		}
+		if (flashResTarget != null) {
+			try {
+				@:privateAccess {
+					if (flashResTarget.__texture != null) {
+						flashResTarget.__texture.dispose();
+						flashResTarget.__texture = null;
+					}
+				}
+				flashResTarget.dispose();
+			} catch (e:Dynamic) {
+				if (logFn != null) {
+					logFn("flashResTarget dispose skipped: " + Std.string(e));
+				}
+			}
+			flashResTarget = null;
+		}
+		flashResRenderer = null;
+	}
+
+	function restoreFlashResRootRenderable():Void {
+		if (flashResHiddenRoot) {
+			if (facade != null && facade.scalingRoot != null) {
+				@:privateAccess facade.scalingRoot.__renderable = true;
+			}
+			flashResHiddenRoot = false;
+		}
+	}
+
+	function disableFlashResScaling():Void {
+		flashResActive = false;
+		restoreFlashResRootRenderable();
+		if (flashResPre != null) {
+			flashResPre.removeEventListener(RenderEvent.RENDER_OPENGL, onFlashResPreRender);
+			if (flashResPre.parent != null) {
+				flashResPre.parent.removeChild(flashResPre);
+			}
+			flashResPre = null;
+		}
+		if (flashResBitmap != null) {
+			flashResBitmap.removeEventListener(RenderEvent.RENDER_OPENGL, onFlashResPostRender);
+			flashResBitmap.bitmapData = null;
+			if (flashResBitmap.parent != null) {
+				flashResBitmap.parent.removeChild(flashResBitmap);
+			}
+			flashResBitmap = null;
+		}
+		disposeFlashResTarget();
+		flashResW = 0;
+		flashResH = 0;
+	}
+
+	function syncFlashResOrder():Void {
+		if (!flashResActive || stage == null || facade == null || facade.scalingRoot == null || flashResPre == null || flashResBitmap == null) {
+			return;
+		}
+		var root = facade.scalingRoot;
+		if (root.parent != stage) {
+			return;
+		}
+		if (flashResPre.parent != stage) {
+			stage.addChild(flashResPre);
+		}
+		if (flashResBitmap.parent != stage) {
+			stage.addChild(flashResBitmap);
+		}
+		var rootIdx = stage.getChildIndex(root);
+		var preIdx = stage.getChildIndex(flashResPre);
+		if (preIdx != rootIdx - 1) {
+			var targetPre = preIdx < rootIdx ? rootIdx - 1 : rootIdx;
+			stage.setChildIndex(flashResPre, targetPre);
+		}
+		rootIdx = stage.getChildIndex(root);
+		var bmpIdx = stage.getChildIndex(flashResBitmap);
+		if (bmpIdx != rootIdx + 1) {
+			var targetBmp = bmpIdx > rootIdx ? rootIdx + 1 : rootIdx;
+			stage.setChildIndex(flashResBitmap, targetBmp);
+		}
+		if (letterboxOverlay != null && letterboxOverlay.parent == stage
+			&& stage.getChildIndex(letterboxOverlay) != stage.numChildren - 1) {
+			stage.setChildIndex(letterboxOverlay, stage.numChildren - 1);
+		}
+	}
+
+	function syncFlashResScaling(isFullCanvas:Bool, dpr:Float, lbX:Int, lbY:Int, lbW:Int, lbH:Int):Void {
+		var want = isFullCanvas && lbW > 0 && lbH > 0
+			&& (Math.abs(currentResFactorX - 1.0) > 0.002 || Math.abs(currentResFactorY - 1.0) > 0.002)
+			&& stage != null && facade != null && facade.scalingRoot != null && facade.scalingRoot.parent == stage;
+		if (!want) {
+			disableFlashResScaling();
+			return;
+		}
+
+		var fbW = Math.round(lbW * dpr * currentResFactorX);
+		var fbH = Math.round(lbH * dpr * currentResFactorY);
+		var maxTex = (Graphics.maxTextureWidth != null && Graphics.maxTextureWidth > 0)
+			? Std.int(Math.min(4096, Graphics.maxTextureWidth)) : 4096;
+		if (fbW > maxTex || fbH > maxTex) {
+			var s = Math.min(maxTex / fbW, maxTex / fbH);
+			fbW = Math.floor(fbW * s);
+			fbH = Math.floor(fbH * s);
+		}
+		if (fbW < 64) fbW = 64;
+		if (fbH < 64) fbH = 64;
+
+		targetLbX = lbX;
+		targetLbY = lbY;
+		targetLbW = lbW;
+		targetLbH = lbH;
+
+		if (flashResTarget != null && (flashResW != fbW || flashResH != fbH)) {
+			disposeFlashResTarget();
+		}
+		flashResW = fbW;
+		flashResH = fbH;
+
+		if (flashResPre == null) {
+			flashResPre = new Sprite();
+			flashResPre.name = "display_tweaks_flash_res_pre";
+			flashResPre.mouseEnabled = false;
+			flashResPre.mouseChildren = false;
+			flashResPre.visible = true;
+			flashResPre.addEventListener(RenderEvent.RENDER_OPENGL, onFlashResPreRender);
+		}
+		if (flashResBitmap == null) {
+			flashResBitmap = new Bitmap(null, cast 2, true); // PixelSnapping.NEVER
+			flashResBitmap.name = "display_tweaks_flash_res_bmp";
+			flashResBitmap.smoothing = true;
+			flashResBitmap.visible = true;
+			flashResBitmap.addEventListener(RenderEvent.RENDER_OPENGL, onFlashResPostRender);
+		}
+		flashResBitmap.x = lbX;
+		flashResBitmap.y = lbY;
+		flashResBitmap.scaleX = lbW / fbW;
+		flashResBitmap.scaleY = lbH / fbH;
+		flashResBitmap.smoothing = true;
+
+		flashResActive = true;
+		syncFlashResOrder();
+	}
+
+	function onFlashResPreRender(ev:RenderEvent):Void {
+		if (!flashResActive || stage == null || facade == null || facade.scalingRoot == null
+			|| flashResBitmap == null || flashResW < 1 || flashResH < 1 || targetLbW < 1 || targetLbH < 1) {
+			return;
+		}
+		var root = facade.scalingRoot;
+		if (!root.visible) {
+			flashResBitmap.visible = false;
+			return;
+		}
+		var parentRenderer:OpenGLRenderer = Std.downcast(ev.renderer, OpenGLRenderer);
+		if (parentRenderer == null) {
+			return;
+		}
+		var context:Context3D = @:privateAccess parentRenderer.__context3D;
+		if (context == null) {
+			return;
+		}
+
+		var reqW = flashResW;
+		var reqH = flashResH;
+		if (flashResTarget == null || flashResTarget.width != reqW || flashResTarget.height != reqH) {
+			disposeFlashResTarget();
+			var rtt = context.createRectangleTexture(reqW, reqH, cast 1, true); // Context3DTextureFormat.BGRA
+			flashResTarget = BitmapData.fromTexture(rtt);
+			if (flashResTarget == null || flashResTarget.width < 1 || flashResTarget.height < 1) {
+				return;
+			}
+			flashResW = flashResTarget.width;
+			flashResH = flashResTarget.height;
+		}
+		if (flashResRenderer == null || @:privateAccess flashResRenderer.__context3D != context) {
+			flashResRenderer = @:privateAccess new OpenGLRenderer(context, flashResTarget);
+			@:privateAccess flashResRenderer.__worldTransform = new Matrix();
+			@:privateAccess flashResRenderer.__worldColorTransform = new ColorTransform();
+			@:privateAccess flashResRenderer.__worldAlpha = 1.0;
+		}
+
+		@:privateAccess {
+			var cacheRTT = context.__state.renderToTexture;
+			var cacheRTTDepthStencil = context.__state.renderToTextureDepthStencil;
+			var cacheRTTAntiAlias = context.__state.renderToTextureAntiAlias;
+			var cacheRTTSurfaceSelector = context.__state.renderToTextureSurfaceSelector;
+			var cacheBlendMode = parentRenderer.__blendMode;
+
+			parentRenderer.__suspendClipAndMask();
+			flashResRenderer.__copyShader(parentRenderer);
+			flashResRenderer.__stage = stage;
+			flashResRenderer.__allowSmoothing = parentRenderer.__allowSmoothing;
+			flashResRenderer.__pixelRatio = parentRenderer.__pixelRatio;
+			flashResRenderer.__worldAlpha = 1.0;
+			flashResRenderer.__worldColorTransform.__identity();
+
+			var sx = flashResW / targetLbW;
+			var sy = flashResH / targetLbH;
+			flashResRenderer.__worldTransform.setTo(sx, 0, 0, sy, -targetLbX * sx, -targetLbY * sy);
+
+			flashResTarget.__setUVRect(context, 0, 0, flashResW, flashResH);
+			flashResRenderer.__setRenderTarget(flashResTarget);
+
+			var renderedOk = false;
+			try {
+				var tex = flashResTarget.getTexture(context);
+				context.setRenderToTexture(tex, true);
+				context.setScissorRectangle(null);
+				context.clear(0, 0, 0, 0, 1, 0, 0x07); // Context3DClearMask.ALL
+				root.__renderable = true;
+				flashResTarget.__drawGL(root, flashResRenderer);
+				renderedOk = true;
+			} catch (e:Dynamic) {
+				if (logFn != null) {
+					logFn("flashRes draw skipped: " + Std.string(e));
+				}
+			}
+
+			parentRenderer.__blendMode = null;
+			parentRenderer.__setBlendMode(cacheBlendMode != null ? cacheBlendMode : cast 10); // BlendMode.NORMAL
+			parentRenderer.__copyShader(flashResRenderer);
+			if (cacheRTT != null) {
+				context.setRenderToTexture(cacheRTT, cacheRTTDepthStencil, cacheRTTAntiAlias, cacheRTTSurfaceSelector);
+			} else {
+				context.setRenderToBackBuffer();
+			}
+			parentRenderer.__resumeClipAndMask(flashResRenderer);
+			parentRenderer.setViewport();
+
+			if (renderedOk) {
+				if (flashResBitmap.bitmapData != flashResTarget) {
+					flashResBitmap.bitmapData = flashResTarget;
+				}
+				flashResBitmap.x = targetLbX;
+				flashResBitmap.y = targetLbY;
+				flashResBitmap.scaleX = targetLbW / flashResW;
+				flashResBitmap.scaleY = targetLbH / flashResH;
+				flashResBitmap.smoothing = true;
+				flashResBitmap.visible = true;
+				root.__renderable = false;
+				flashResHiddenRoot = true;
+			} else {
+				flashResBitmap.visible = false;
+				root.__renderable = true;
+				flashResHiddenRoot = false;
+			}
+		}
+	}
+
+	function onFlashResPostRender(_:RenderEvent):Void {
+		restoreFlashResRootRenderable();
+	}
+
 	function ensureOverlayIsolation(st:Starling, root:Sprite):Void {
 		if (overlayDetached || st == null || root == null) {
 			return;
@@ -565,13 +1069,54 @@ class DisplayScaleManager {
 		return Starling.current;
 	}
 
-	inline function isWorldScaleActive():Bool {
-		return Math.abs(currentRenderScale - 1.0) > 0.001;
+	function resolveStarlingWorld():StarlingDisplayObject {
+		if (cachedWorld != null && cachedWorld.stage != null) {
+			return cachedWorld;
+		}
+		if (facade != null && facade.starlingLayerManager != null) {
+			var w = @:privateAccess facade.starlingLayerManager.mWorld;
+			if (w != null && w.stage != null) {
+				cachedWorld = w;
+				return cachedWorld;
+			}
+		}
+		return null;
 	}
 
-	inline function computeWorldFilterResolution():Float {
-		var resRef = currentDisplayMode == "fullscreen" ? Math.max(currentResFactorX, currentResFactorY) : 1.0;
-		return Math.max(0.05, Math.min(4.0, currentRenderScale * resRef));
+	inline function isWorldScaleActive():Bool {
+		// Bypass FragmentFilter overhead completely at 100% when sharpness=0% or Upscaler=Off.
+		return Math.abs(currentRenderScale - 1.0) > 0.001
+			|| (currentUpscalerMode != "off" && currentFilterSharpness > 0.5);
+	}
+
+	function computeWorldFilterResolution():Float {
+		var dpr = (stage != null && stage.window != null && stage.window.scale > 0) ? stage.window.scale : 1.0;
+		var isFullCanvas = (currentDisplayMode == "fullscreen" || currentDisplayMode == "borderless");
+		var resFx = isFullCanvas ? currentResFactorX : 1.0;
+		var resFy = isFullCanvas ? currentResFactorY : 1.0;
+		var st = getStarling();
+		var bbScale = (st != null && st.painter != null && st.painter.backBufferScaleFactor > 0) ? st.painter.backBufferScaleFactor : 1.0;
+		var targetPixW = targetVpW * dpr * resFx;
+		var targetPixH = targetVpH * dpr * resFy;
+		var maxBbW = 4096.0;
+		var maxBbH = 4096.0;
+		if (st != null && st.stage3D != null) {
+			var ctx = st.stage3D.context3D != null ? st.stage3D.context3D : st._context;
+			if (ctx != null) {
+				if (ctx.maxBackBufferWidth > 0) maxBbW = ctx.maxBackBufferWidth * 1.0;
+				if (ctx.maxBackBufferHeight > 0) maxBbH = ctx.maxBackBufferHeight * 1.0;
+			}
+		}
+		if (targetPixW > maxBbW || targetPixH > maxBbH) {
+			var cf = Math.min(maxBbW / targetPixW, maxBbH / targetPixH);
+			targetPixW *= cf;
+			targetPixH *= cf;
+		}
+		var csf = (currentStarW > 0 && targetVpW > 0) ? (targetVpW * bbScale / currentStarW) : bbScale;
+		var basePixW = currentStarW * csf;
+		var basePixH = currentStarH * csf;
+		var scaleToBb = (basePixW > 0 && basePixH > 0) ? Math.max(targetPixW / basePixW, targetPixH / basePixH) : (dpr / bbScale);
+		return Math.max(0.05, Math.min(4.0, currentRenderScale * scaleToBb));
 	}
 
 	inline function isScreenSpaceLayer(ch:StarlingDisplayObject):Bool {
@@ -593,10 +1138,13 @@ class DisplayScaleManager {
 	}
 
 	function syncStarlingRenderListener(st:Starling):Void {
-		if (!isWorldScaleActive()) {
+		var world = cachedWorld != null ? cachedWorld : resolveStarlingWorld();
+		if (!isWorldScaleActive() && (world == null || world.filter == null)) {
 			detachPainterSyncHook();
 		}
-		var wantListener = (customWorld != null || isWorldScaleActive()) && st != null;
+		var hasCustomRes = Math.abs(currentResFactorX - 1.0) > 0.002 || Math.abs(currentResFactorY - 1.0) > 0.002;
+		var hasWorldFilter = (world != null && world.filter != null);
+		var wantListener = (customWorld != null || isWorldScaleActive() || currentNeedExpand || hasCustomRes || lastInRunState == 1 || hasWorldFilter) && st != null;
 		if (wantListener) {
 			if (renderListenerStarling != st) {
 				detachStarlingRenderListener();
@@ -653,48 +1201,47 @@ class DisplayScaleManager {
 		}
 		painterBatchHooks.resize(0);
 		hookedPainter = null;
-		cachedCtx3D = null;
-		cachedCtxState = null;
 	}
 
 	function makeWrappedBatchComplete(painter:Painter, orig:Dynamic):Dynamic {
 		return function(batch:Dynamic):Void {
-			ensureContextRenderTargetSync(painter);
+			syncContextRenderTarget(painter);
 			orig(batch);
 		};
 	}
 
-	function ensureContextRenderTargetSync(painter:Painter):Void {
-		var state = painter.state;
-		if (state == null) {
-			return;
-		}
-		var rtt = state.renderTarget;
-		if (rtt == null) {
+	public static function syncContextRenderTarget(painter:Painter):Void {
+		if (painter == null || painter.state == null) {
 			return;
 		}
 		var ctx3d = painter.context;
 		if (ctx3d == null) {
 			return;
 		}
-		if (cachedCtx3D != ctx3d) {
-			cachedCtx3D = ctx3d;
-			cachedCtxState = Reflect.field(ctx3d, "__contextState");
+		if (sCachedCtx3D != ctx3d) {
+			sCachedCtx3D = ctx3d;
+			sCachedCtxState = Reflect.field(ctx3d, "__contextState");
+			sCachedState = Reflect.field(ctx3d, "__state");
 		}
-		if (cachedCtxState == null) {
+		var cs = sCachedCtxState;
+		var st = sCachedState;
+		if (cs == null || st == null) {
 			return;
 		}
-		var rttBase = rtt.base;
-		if (rttBase == null) {
-			return;
-		}
-		// OpenFL RectangleTexture.__getGLFramebuffer binds GL to the new texture without clearing
-		// __contextState.renderToTexture, so flushing the prior RTT batch skips gl.bindFramebuffer.
-		if (Reflect.field(cachedCtxState, "renderToTexture") == rttBase) {
-			var curFbo:Dynamic = Reflect.field(cachedCtxState, "__currentGLFramebuffer");
+		var rtt = painter.state.renderTarget;
+		var rttBase:Dynamic = rtt != null ? rtt.base : null;
+		var curFbo:Dynamic = Reflect.field(cs, "__currentGLFramebuffer");
+		// OpenFL RectangleTexture.__getGLFramebuffer binds GL to the new texture without updating
+		// __contextState.renderToTexture, so __flushGLFramebuffer can skip gl.bindFramebuffer.
+		if (rttBase != null) {
 			var targetFbo:Dynamic = Reflect.field(rttBase, "__glFramebuffer");
-			if (curFbo != targetFbo) {
-				Reflect.setField(cachedCtxState, "renderToTexture", null);
+			if (Reflect.field(cs, "renderToTexture") == rttBase && curFbo != targetFbo) {
+				Reflect.setField(cs, "renderToTexture", null);
+			}
+		} else {
+			var primaryFbo:Dynamic = Reflect.field(st, "__primaryGLFramebuffer");
+			if (Reflect.field(cs, "renderToTexture") == null && curFbo != primaryFbo) {
+				Reflect.setField(cs, "__currentGLFramebuffer", null);
 			}
 		}
 	}
@@ -706,11 +1253,37 @@ class DisplayScaleManager {
 		}
 	}
 
+	static function extractColorMatrix(filter:Null<FragmentFilter>):Null<Array<Float>> {
+		var cm = Std.downcast(filter, ColorMatrixFilter);
+		if (cm == null || cm.matrix == null || cm.matrix.length < 20) {
+			return null;
+		}
+		return [for (i in 0...20) cm.matrix[i]];
+	}
+
 	function onStarlingPreRender(_:StarlingEvent):Void {
 		var st = renderListenerStarling != null ? renderListenerStarling : getStarling();
 		if (st == null || st.root == null) {
 			return;
 		}
+		if (st.painter != null) {
+			syncContextRenderTarget(st.painter);
+		}
+		syncFadeWash();
+		syncTweenLayerOffset();
+		if (Math.abs(currentResFactorX - 1.0) > 0.002 || Math.abs(currentResFactorY - 1.0) > 0.002) {
+			if (syncStage3D(st, targetVpX, targetVpY, targetVpW, targetVpH, currentResFactorX, currentResFactorY) && st.painter != null) {
+				st.painter.clear(st.stage != null ? st.stage.color : 0xFF000000, 1.0);
+			}
+		}
+
+		var prevWorld = cachedWorld;
+		var world = resolveStarlingWorld();
+		if (world != null && world != prevWorld) {
+			syncStarlingWorldOffset(st);
+			return;
+		}
+
 		if (customWorld != null) {
 			var rootContainer = Std.downcast(st.root, StarlingContainer);
 			if (rootContainer != null && (rootContainer.numChildren != cachedStarRootCount
@@ -719,26 +1292,83 @@ class DisplayScaleManager {
 				|| rootContainer.getChildAt(0) != customWorld
 				|| customWorld.filter != worldFilter
 				|| worldFilter == null
+				|| worldFilter.disposed
 				|| Math.abs(worldFilter.resolution - cachedWorldFilterRes) > 0.001)) {
 				syncStarlingWorldOffset(st);
 			}
-		} else if (cachedWorld != null && isWorldScaleActive()) {
-			if (cachedWorld.filter == null || Math.abs(cachedWorld.filter.resolution - cachedWorldFilterRes) > 0.001) {
-				syncStarlingWorldOffset(st);
+		} else if (world != null) {
+			if (isWorldScaleActive()) {
+				if (world.filter == null) {
+					// Revive cleared mWorld.filter via saturateWorld(null): drop death matrix and re-attach upscaler.
+					activeDeathColorMatrix = null;
+					if (worldFilter != null && worldFilter.disposed) {
+						worldFilter = null;
+					}
+					applyWorldFilter(st, world);
+				} else if (world.filter != worldFilter) {
+					// Death (or another game ColorMatrixFilter) replaced mWorld.filter and disposed the old filter.
+					var deathMat = extractColorMatrix(world.filter);
+					if (deathMat != null) {
+						activeDeathColorMatrix = deathMat;
+						var oldGameFilter = world.filter;
+						world.filter = null;
+						oldGameFilter.dispose();
+					}
+					if (worldFilter != null && worldFilter.disposed) {
+						worldFilter = null;
+					}
+					applyWorldFilter(st, world);
+				} else if (worldFilter == null || worldFilter.disposed || Math.abs(worldFilter.resolution - cachedWorldFilterRes) > 0.001) {
+					applyWorldFilter(st, world);
+				}
+				if (worldFilter != null && !worldFilter.disposed) {
+					worldFilter.setColorMatrix(activeDeathColorMatrix);
+					if (!worldFilter.alwaysDrawToBackBuffer) {
+						worldFilter.alwaysDrawToBackBuffer = true;
+					}
+					world.setRequiresRedraw();
+				}
+			} else if (world.filter != null) {
+				ensurePainterSyncHook(st);
+				if (!world.filter.alwaysDrawToBackBuffer) {
+					world.filter.alwaysDrawToBackBuffer = true;
+				}
+				if (world.filter.resolution != 1.0) {
+					world.filter.resolution = 1.0;
+				}
+				world.setRequiresRedraw();
+			} else {
+				detachPainterSyncHook();
 			}
 		}
 	}
 
 	function clearWorldFilter(target:StarlingDisplayObject):Void {
-		if (!isWorldScaleActive()) {
-			detachPainterSyncHook();
-		}
+		var savedDeath = activeDeathColorMatrix;
 		if (worldFilter != null) {
 			if (target != null && target.filter == worldFilter) {
 				target.filter = null;
 			}
-			worldFilter.dispose();
+			if (!worldFilter.disposed) {
+				worldFilter.dispose();
+			}
 			worldFilter = null;
+		}
+		if (savedDeath != null && target != null && target.stage != null && target.filter == null && !isWorldScaleActive()) {
+			var fvCls = Type.resolveClass("openfl._Vector.FloatVector");
+			if (fvCls != null) {
+				var matVec = Type.createInstance(fvCls, [0, false, savedDeath, false]);
+				var restored = new ColorMatrixFilter(cast matVec);
+				restored.alwaysDrawToBackBuffer = true;
+				target.filter = restored;
+				target.setRequiresRedraw();
+			}
+			activeDeathColorMatrix = null;
+		} else if (target == null || target.filter == null) {
+			activeDeathColorMatrix = null;
+		}
+		if (!isWorldScaleActive() && (target == null || target.filter == null)) {
+			detachPainterSyncHook();
 		}
 	}
 
@@ -748,28 +1378,38 @@ class DisplayScaleManager {
 			return;
 		}
 		var filterRes = cachedWorldFilterRes;
-		if (target.filter == null) {
-			if (worldFilter == null) {
-				if (st.stage3D == null) {
-					return;
+		if (target.filter != null && target.filter != worldFilter) {
+			var deathMat = extractColorMatrix(target.filter);
+			if (deathMat != null) {
+				activeDeathColorMatrix = deathMat;
+				var oldFilter = target.filter;
+				target.filter = null;
+				oldFilter.dispose();
+			} else {
+				// Unknown custom filter: respect it and scale its resolution.
+				if (Math.abs(target.filter.resolution - filterRes) > 0.001) {
+					target.filter.resolution = filterRes;
 				}
-				st.makeCurrent();
-				worldFilter = new FragmentFilter();
-				worldFilter.alwaysDrawToBackBuffer = true;
+				return;
 			}
-			if (Math.abs(worldFilter.resolution - filterRes) > 0.001) {
-				worldFilter.resolution = filterRes;
+		}
+		if (worldFilter != null && worldFilter.disposed) {
+			worldFilter = null;
+		}
+		if (worldFilter == null) {
+			if (st.stage3D == null) {
+				return;
 			}
+			st.makeCurrent();
+			worldFilter = new WorldUpscaleFilter();
+		}
+		worldFilter.configure(currentUpscalerMode, currentFilterSharpness);
+		worldFilter.setColorMatrix(activeDeathColorMatrix);
+		if (Math.abs(worldFilter.resolution - filterRes) > 0.001) {
+			worldFilter.resolution = filterRes;
+		}
+		if (target.filter != worldFilter) {
 			target.filter = worldFilter;
-		} else if (target.filter == worldFilter) {
-			if (Math.abs(worldFilter.resolution - filterRes) > 0.001) {
-				worldFilter.resolution = filterRes;
-			}
-		} else {
-			// Preserve game's own world filter (e.g., saturateWorld ColorMatrixFilter) while applying Render Scale.
-			if (Math.abs(target.filter.resolution - filterRes) > 0.001) {
-				target.filter.resolution = filterRes;
-			}
 		}
 	}
 
@@ -820,10 +1460,10 @@ class DisplayScaleManager {
 	}
 
 	function unwrapCustomWorld(st:Starling):Void {
-		clearWorldFilter(customWorld);
 		if (customWorld == null) {
 			return;
 		}
+		clearWorldFilter(customWorld);
 		var rootContainer = (st != null && st.root != null) ? Std.downcast(st.root, StarlingContainer) : null;
 		if (rootContainer != null && customWorld.parent == rootContainer) {
 			var insertAt = rootContainer.getChildIndex(customWorld);
@@ -847,38 +1487,39 @@ class DisplayScaleManager {
 		if (st == null || st.root == null) {
 			return;
 		}
-		if (!cachedWorldResolved && facade != null && facade.starlingLayerManager != null) {
-			cachedWorldResolved = true;
-			var wObj:Dynamic = Reflect.field(facade.starlingLayerManager, "mWorld");
-			if (wObj != null && Std.isOfType(wObj, StarlingDisplayObject)) {
-				cachedWorld = cast wObj;
-			}
-		}
-
+		var world = resolveStarlingWorld();
 		var wantScale = isWorldScaleActive();
 
-		if (cachedWorld != null && cachedWorld.stage != null) {
+		if (world != null) {
 			unwrapCustomWorld(st);
-			// Newer build with StarlingWorld wrapper
-			if (cachedWorld.x != targetWorldOffX) cachedWorld.x = targetWorldOffX;
-			if (cachedWorld.y != targetWorldOffY) cachedWorld.y = targetWorldOffY;
+			if (world.x != targetWorldOffX) world.x = targetWorldOffX;
+			if (world.y != targetWorldOffY) world.y = targetWorldOffY;
 			if (st.root.x != 0) st.root.x = 0;
 			if (st.root.y != 0) st.root.y = 0;
 
 			if (wantScale) {
-				applyWorldFilter(st, cachedWorld);
+				applyWorldFilter(st, world);
 			} else {
-				clearWorldFilter(cachedWorld);
-				if (cachedWorld.filter != null && cachedWorld.filter.resolution != 1.0) {
-					cachedWorld.filter.resolution = 1.0;
+				clearWorldFilter(world);
+				if (world.filter != null) {
+					ensurePainterSyncHook(st);
+					if (!world.filter.alwaysDrawToBackBuffer) {
+						world.filter.alwaysDrawToBackBuffer = true;
+					}
+					if (world.filter.resolution != 1.0) {
+						world.filter.resolution = 1.0;
+					}
+					world.setRequiresRedraw();
 				}
 			}
+			syncTweenLayerOffset();
 			syncStarlingRenderListener(st);
 			return;
 		}
 
 		var rootContainer = Std.downcast(st.root, StarlingContainer);
 		if (rootContainer == null) {
+			syncTweenLayerOffset();
 			return;
 		}
 
@@ -891,10 +1532,14 @@ class DisplayScaleManager {
 			if (rootContainer.x != 0) rootContainer.x = 0;
 			if (rootContainer.y != 0) rootContainer.y = 0;
 			for (layer in screenSpaceLayers) {
+				if (layer.name == "StarlingLayer_tween") {
+					continue;
+				}
 				if (layer.x != 0) layer.x = 0;
 				if (layer.y != 0) layer.y = 0;
 			}
 			applyWorldFilter(st, wrapper);
+			syncTweenLayerOffset();
 			syncStarlingRenderListener(st);
 			return;
 		}
@@ -923,9 +1568,13 @@ class DisplayScaleManager {
 		var invX = -targetWorldOffX;
 		var invY = -targetWorldOffY;
 		for (layer in screenSpaceLayers) {
+			if (layer.name == "StarlingLayer_tween") {
+				continue;
+			}
 			if (layer.x != invX) layer.x = invX;
 			if (layer.y != invY) layer.y = invY;
 		}
+		syncTweenLayerOffset();
 	}
 
 	function syncRunStateVisuals(force:Bool = false):Void {
@@ -954,16 +1603,16 @@ class DisplayScaleManager {
 		}
 
 		// In RunState + expanded FOV (Adaptive or Fullscreen Stretch with non-16:9 Aspect Ratio):
-		// reveal expanded dungeon world edge-to-edge (hide letterbox + Town side wings).
-		// Outside RunState (Town/Menus): keep OutOufBoundLetterbox visible (clips off-stage FriendsBar etc.) and show side wings.
+		// reveal expanded dungeon world edge-to-edge (hide letterbox + Town side wings) and anchor Dungeon HUD.
 		var expandRun = (inRun == 1 && currentNeedExpand);
+		var hideStandardSideArt = (currentViewOption == "standard" && !currentKeepSideArt);
 		if (cachedLetterbox != null) {
-			var wantLb = !expandRun;
+			var wantLb = !expandRun && !hideStandardSideArt;
 			if (cachedLetterbox.visible != wantLb) {
 				cachedLetterbox.visible = wantLb;
 			}
 		}
-		var wantSideArt = !expandRun;
+		var wantSideArt = !expandRun && !hideStandardSideArt;
 		for (art in sideArtObjects) {
 			if (art.visible != wantSideArt) {
 				art.visible = wantSideArt;
@@ -972,20 +1621,24 @@ class DisplayScaleManager {
 
 		// Ensure opaque Starling background clear alpha=0xFF so empty canvas regions never turn transparent/white.
 		var st = getStarling();
-		if (st != null && st.stage != null) {
-			var wantColor:UInt = inRun == 1 ? 0xFF000000 : 0xFF1E0808;
-			if (st.stage.color != wantColor) {
-				st.stage.color = wantColor;
+		if (st != null) {
+			if (st.stage != null) {
+				var wantColor:UInt = inRun == 1 ? 0xFF000000 : 0xFF1E0808;
+				if (st.stage.color != wantColor) {
+					st.stage.color = wantColor;
+				}
 			}
+			syncStarlingRenderListener(st);
 		}
 
-		// Expand TileGrid visibility strictly in RunState when FOV expands beyond 1920x1080.
+		// Expand TileGrid visibility & anchor HUD strictly in RunState when FOV expands beyond 1920x1080.
 		if (expandRun) {
 			attachTileExpandTask();
 		} else {
 			clearExtraTiles();
 			detachTileExpandTask();
 		}
+		hudAnchor.sync(facade, inRun, currentNeedExpand, targetWorldOffX, targetWorldOffY, currentStarW, currentHudScale, currentHudSpreadRatio);
 	}
 
 	function updateStateWatch(active:Bool):Void {
@@ -1006,6 +1659,8 @@ class DisplayScaleManager {
 		if (facade == null) {
 			return;
 		}
+		restoreFlashResRootRenderable();
+		syncFlashResOrder();
 		var st = getStarling();
 		if (st != null) {
 			if (!overlayDetached) {
@@ -1014,15 +1669,16 @@ class DisplayScaleManager {
 					setAdaptiveFallbackHooks(false);
 				}
 			}
-			// When render-scale listener is attached with an active world wrapper, onStarlingPreRender
+			var world = resolveStarlingWorld();
+			// When render-scale listener is attached with an active world container, onStarlingPreRender
 			// verifies/repairs the wrapper & filter right before Starling renders (avoids double work per frame).
-			if (renderListenerStarling != st || (customWorld == null && cachedWorld == null)) {
+			if (renderListenerStarling != st || (customWorld == null && world == null)) {
 				var root = st.root;
 				if (root != null) {
-					var needSync = !cachedWorldResolved;
-					if (!needSync && cachedWorld != null && cachedWorld.stage != null) {
-						needSync = cachedWorld.x != targetWorldOffX || cachedWorld.y != targetWorldOffY;
-					} else if (!needSync) {
+					var needSync = world != null
+						? (world.x != targetWorldOffX || world.y != targetWorldOffY)
+						: false;
+					if (!needSync && world == null) {
 						var rootContainer = Std.downcast(root, StarlingContainer);
 						needSync = rootContainer == null
 							|| rootContainer.numChildren != cachedStarRootCount
@@ -1037,12 +1693,20 @@ class DisplayScaleManager {
 			if (pendingBackBufferRefresh > 0 && st.painter != null && stage != null) {
 				pendingBackBufferRefresh--;
 				st.painter.refreshBackBufferSize(stage.contentsScaleFactor);
+				cachedWorldFilterRes = computeWorldFilterResolution();
 				if (pendingBackBufferRefresh == 0 && !cachedNeedWatch) {
 					updateStateWatch(false);
 				}
 			}
 		}
+		if (currentNeedExpand) {
+			syncFadeSprite(currentStarW, currentStarH);
+			syncCutsceneLetterbox(currentStarW, currentStarH);
+		}
 		syncRunStateVisuals(false);
+		if ((lastInRunState == 1 && (currentNeedExpand || Math.abs(currentHudScale - 1.0) > 0.001)) || hudAnchor.isAnchored()) {
+			hudAnchor.sync(facade, lastInRunState, currentNeedExpand, targetWorldOffX, targetWorldOffY, currentStarW, currentHudScale, currentHudSpreadRatio);
+		}
 	}
 
 	function attachTileExpandTask():Void {
@@ -1059,13 +1723,114 @@ class DisplayScaleManager {
 			&& r.y < bottom && (r.y + r.height) > top;
 	}
 
+	function clearOuterFillers():Void {
+		for (t in outerFillerList) {
+			if (t != null && !t.isDestroyed) {
+				try {
+					if (t.isOnStage) {
+						t.removeFromStage();
+					}
+					t.destroy();
+				} catch (e:Dynamic) {
+					if (logFn != null) {
+						logFn("outer filler destroy skipped: " + Std.string(e));
+					}
+				}
+			}
+		}
+		outerFillerList.resize(0);
+		outerFillerTiles.clear();
+		attemptedFillerCells.clear();
+	}
+
 	inline function resetTileCache():Void {
+		clearOuterFillers();
 		cachedFloor = null;
 		cachedTileGrid = null;
 		cachedTilesVec = null;
 		cachedRawTileCount = -1;
 		nonNullTiles.resize(0);
 		lastTileVrX = Math.NaN;
+	}
+
+	function ensureVisibleFillerTiles(floor:DistributedDungeonFloor, tg:TileGrid, expLeft:Float, expTop:Float, expRight:Float, expBottom:Float):Void {
+		if (floor == null || tg == null || nonNullTiles.length == 0) {
+			return;
+		}
+		var dff:DungeonFloorFactory = @:privateAccess floor.mDungeonFloorFactory;
+		var tf:TileFactory = dff != null ? dff.tileFactory : null;
+		if (tf == null || tf.mFillerTiles == null || tf.mFillerTiles.length == 0) {
+			return;
+		}
+		var fillerDef:Dynamic = tf.mFillerTiles[0];
+		var rawId:Dynamic = fillerDef != null ? Reflect.field(fillerDef, "id") : null;
+		var fillerId:String = rawId != null ? Std.string(rawId) : null;
+		if (fillerId == null || fillerId.length == 0) {
+			return;
+		}
+		var gridW:Int = Std.int(@:privateAccess tg.mGridWidth);
+		var gridH:Int = Std.int(@:privateAccess tg.mGridHeight);
+		if (gridW <= 0 || gridH <= 0) {
+			return;
+		}
+
+		var minCol = Math.floor((expLeft + 900.0) / 900.0);
+		var maxCol = Math.floor((expRight + 900.0) / 900.0);
+		var minRow = Math.floor((expTop + 900.0) / 900.0);
+		var maxRow = Math.floor((expBottom + 900.0) / 900.0);
+		if ((maxCol - minCol) > 12 || (maxRow - minRow) > 12) {
+			return;
+		}
+
+		var noopInit:Dynamic = function(_:Tile):Void {};
+		for (row in minRow...(maxRow + 1)) {
+			for (col in minCol...(maxCol + 1)) {
+				var key = col + "," + row;
+				if (attemptedFillerCells.exists(key)) {
+					continue;
+				}
+				var inGrid = (col >= 0 && col < gridW && row >= 0 && row < gridH);
+				if (inGrid) {
+					if (tg.getTileAtIndex((col : UInt), (row : UInt)) != null) {
+						attemptedFillerCells.set(key, true);
+						continue;
+					}
+				} else if (outerFillerTiles.exists(key)) {
+					attemptedFillerCells.set(key, true);
+					continue;
+				}
+
+				attemptedFillerCells.set(key, true);
+				var usage = new DungeonTileUsage();
+				usage.tileId = fillerId;
+				usage.x = col * 900 - 900;
+				usage.y = row * 900 - 900;
+
+				try {
+					if (inGrid) {
+						var addInGrid:Dynamic = function(t:Tile):Void {
+							if (t == null) return;
+							if (tg.getTileAtIndex((col : UInt), (row : UInt)) == null) {
+								tg.setTileAtPosition(t.position, t);
+								nonNullTiles.push(t);
+							}
+						};
+						tf.buildTile(usage, addInGrid, noopInit, floor, true);
+					} else {
+						var addOuter:Dynamic = function(t:Tile):Void {
+							if (t == null) return;
+							outerFillerTiles.set(key, t);
+							outerFillerList.push(t);
+						};
+						tf.buildTile(usage, addOuter, noopInit, floor, true);
+					}
+				} catch (e:Dynamic) {
+					if (logFn != null) {
+						logFn("filler tile skipped: " + Std.string(e));
+					}
+				}
+			}
+		}
 	}
 
 	function detachTileExpandTask():Void {
@@ -1084,42 +1849,9 @@ class DisplayScaleManager {
 		if (st == null || st.stage == null) {
 			return;
 		}
-		var heroOwner = facade.hud.ownedHero;
-		if (heroOwner == null) {
-			return;
+		if (lastInRunState == 1 && (currentNeedExpand || Math.abs(currentHudScale - 1.0) > 0.001 || hudAnchor.isAnchored())) {
+			hudAnchor.sync(facade, lastInRunState, currentNeedExpand, targetWorldOffX, targetWorldOffY, currentStarW, currentHudScale, currentHudSpreadRatio);
 		}
-		var floor = heroOwner.distributedDungeonFloor;
-		if (floor == null) {
-			return;
-		}
-		if (floor != cachedFloor || cachedTileGrid == null) {
-			var tg = floor.tileGrid;
-			if (tg == null) {
-				return;
-			}
-			cachedFloor = floor;
-			cachedTileGrid = tg;
-			cachedTilesVec = Reflect.field(tg, "mTiles");
-			cachedRawTileCount = -1;
-			lastTileVrX = Math.NaN;
-		}
-		var tiles:openfl.Vector<Tile> = cast cachedTilesVec;
-		if (tiles == null) {
-			return;
-		}
-		var rawLen = tiles.length;
-		if (rawLen != cachedRawTileCount) {
-			cachedRawTileCount = rawLen;
-			nonNullTiles.resize(0);
-			for (i in 0...rawLen) {
-				var tile = tiles[i];
-				if (tile != null) {
-					nonNullTiles.push(tile);
-				}
-			}
-			lastTileVrX = Math.NaN;
-		}
-
 		var vr:Rectangle = null;
 		try {
 			vr = facade.camera.visibleRectangle;
@@ -1137,6 +1869,57 @@ class DisplayScaleManager {
 		if (zoom <= 0) zoom = 1.0;
 		var stStageW = st.stage.stageWidth;
 		var stStageH = st.stage.stageHeight;
+
+		// Expand actor/entity cull rectangle before ActorRenderer evaluates visibility on wide/tall viewports.
+		if (@:privateAccess facade.camera.mHasCullRect) {
+			var cull = @:privateAccess facade.camera.mCullRect;
+			if (cull != null) {
+				var padCullX = Math.max(0.0, (stStageW - DESIGN_W) * 0.5 / zoom);
+				var padCullY = Math.max(0.0, (stStageH - DESIGN_H) * 0.5 / zoom);
+				cull.setTo(vr.x - padCullX, vr.y - padCullY, vr.width + padCullX * 2.0, vr.height + padCullY * 2.0);
+			}
+		}
+
+		var heroOwner = facade.hud.ownedHero;
+		if (heroOwner == null) {
+			return;
+		}
+		var floor = heroOwner.distributedDungeonFloor;
+		if (floor == null) {
+			return;
+		}
+		if (floor != cachedFloor || cachedTileGrid == null) {
+			var tg = floor.tileGrid;
+			if (tg == null) {
+				return;
+			}
+			clearOuterFillers();
+			cachedFloor = floor;
+			cachedTileGrid = tg;
+			cachedTilesVec = Reflect.field(tg, "mTiles");
+			cachedRawTileCount = -1;
+			lastTileVrX = Math.NaN;
+		}
+		var tiles:Vector<Tile> = cast cachedTilesVec;
+		if (tiles == null) {
+			return;
+		}
+		var rawLen = tiles.length;
+		if (rawLen != cachedRawTileCount || nonNullTiles.length == 0) {
+			cachedRawTileCount = rawLen;
+			nonNullTiles.resize(0);
+			for (i in 0...rawLen) {
+				var tile = tiles[i];
+				if (tile != null) {
+					nonNullTiles.push(tile);
+				}
+			}
+			lastTileVrX = Math.NaN;
+		}
+		if (nonNullTiles.length == 0) {
+			return;
+		}
+
 		var vrX = vr.x;
 		var vrY = vr.y;
 		var vrW = vr.width;
@@ -1176,8 +1959,13 @@ class DisplayScaleManager {
 		var vrRight = vrX + vrW;
 		var vrBottom = vrY + vrH;
 
+		ensureVisibleFillerTiles(floor, cachedTileGrid, expLeft, expTop, expRight, expBottom);
+
 		nextExtraTiles.resize(0);
 		for (t in nonNullTiles) {
+			if (t == null || t.isDestroyed) {
+				continue;
+			}
 			var tb = t.bounds;
 			if (rectOverlaps(tb, expLeft, expTop, expRight, expBottom)) {
 				if (!t.isOnStage) {
@@ -1189,9 +1977,23 @@ class DisplayScaleManager {
 			}
 		}
 
+		for (ot in outerFillerList) {
+			if (ot == null || ot.isDestroyed) {
+				continue;
+			}
+			var ob = ot.bounds;
+			if (rectOverlaps(ob, expLeft, expTop, expRight, expBottom)) {
+				if (!ot.isOnStage) {
+					ot.addToStage();
+				}
+			} else if (ot.isOnStage) {
+				ot.removeFromStage();
+			}
+		}
+
 		// Remove only previous extra tiles that have left expandedBounds and are outside vanilla vr
 		for (prev in extraVisibleTiles) {
-			if (prev != null && prev.isOnStage) {
+			if (prev != null && !prev.isDestroyed && prev.isOnStage) {
 				var pb = prev.bounds;
 				if (!rectOverlaps(pb, expLeft, expTop, expRight, expBottom)
 					&& !rectOverlaps(pb, vrX, vrY, vrRight, vrBottom)) {
@@ -1222,7 +2024,7 @@ class DisplayScaleManager {
 			}
 		}
 		for (t in extraVisibleTiles) {
-			if (t != null && t.isOnStage && (vr == null || t.bounds == null || !t.bounds.intersects(vr))) {
+			if (t != null && !t.isDestroyed && t.isOnStage && (vr == null || t.bounds == null || !t.bounds.intersects(vr))) {
 				try {
 					t.removeFromStage();
 				} catch (e:Dynamic) {
@@ -1261,6 +2063,7 @@ class DisplayScaleManager {
 			if (root.scaleX != targetRootScaleX) root.scaleX = targetRootScaleX;
 			if (root.scaleY != targetRootScaleY) root.scaleY = targetRootScaleY;
 		}
+		@:privateAccess facade.mViewScale = Math.min(targetRootScaleX, targetRootScaleY);
 		var st = getStarling();
 		if (st != null) {
 			syncStarlingWorldOffset(st);
@@ -1281,17 +2084,126 @@ class DisplayScaleManager {
 		}
 	}
 
+	function ensureTextOffsetHook():Void {
+		var root:DisplayObjectContainer = (facade != null) ? facade.scalingRoot : null;
+		if (hookedScalingRoot == root && textAddedHooked) {
+			return;
+		}
+		if (hookedScalingRoot != null && textAddedHooked) {
+			hookedScalingRoot.removeEventListener(Event.ADDED, onScalingRootAdded);
+		}
+		hookedScalingRoot = root;
+		textAddedHooked = false;
+		if (root != null) {
+			root.addEventListener(Event.ADDED, onScalingRootAdded);
+			textAddedHooked = true;
+		}
+	}
+
+	function onScalingRootAdded(_:Event):Void {
+		if (Math.abs(targetRootScaleX - 1.0) > 0.001 || Math.abs(targetRootScaleY - 1.0) > 0.001) {
+			scheduleTextNormalize();
+		}
+	}
+
+	function scheduleTextNormalize():Void {
+		if (textNormalizeScheduled || stage == null) {
+			return;
+		}
+		textNormalizeScheduled = true;
+		stage.addEventListener(Event.ENTER_FRAME, onFlushTextNormalize);
+	}
+
+	function onFlushTextNormalize(_:Event):Void {
+		textNormalizeScheduled = false;
+		if (stage != null) {
+			stage.removeEventListener(Event.ENTER_FRAME, onFlushTextNormalize);
+		}
+		if (facade != null && facade.scalingRoot != null) {
+			normalizeTextOffsetsInTree(facade.scalingRoot);
+		}
+	}
+
+	// OpenFL DisplayObjectRenderer subtracts unscaled TextField.__offsetX/__offsetY when rendering filtered TextFields,
+	// which shifts SWF dynamic text whenever scalingRoot.scale != 1.0. Bake static offsets into __transform cleanly.
+	function normalizeTextOffsetsInTree(obj:DisplayObject):Void {
+		if (obj == null) {
+			return;
+		}
+		if (Std.isOfType(obj, TextField)) {
+			var tf:TextField = cast obj;
+			var p = tf.parent;
+			var isMultiFrameMc = p != null && Std.isOfType(p, MovieClip) && (cast(p, MovieClip)).totalFrames > 1;
+			if (!isMultiFrameMc) {
+				@:privateAccess {
+					var ox:Float = tf.__offsetX;
+					var oy:Float = tf.__offsetY;
+					if (ox != 0.0 || oy != 0.0) {
+						var m = tf.__transform;
+						if (m != null) {
+							m.tx += m.a * ox + m.c * oy;
+							m.ty += m.b * ox + m.d * oy;
+						}
+						tf.__offsetX = 0.0;
+						tf.__offsetY = 0.0;
+						tf.__setTransformDirty();
+						tf.__setRenderDirty();
+					}
+				}
+			}
+			return;
+		}
+		if (Std.isOfType(obj, DisplayObjectContainer)) {
+			var container:DisplayObjectContainer = cast obj;
+			var count = container.numChildren;
+			for (i in 0...count) {
+				normalizeTextOffsetsInTree(container.getChildAt(i));
+			}
+		}
+	}
+
 	public function destroy():Void {
+		disableFlashResScaling();
 		setAdaptiveFallbackHooks(false);
 		detachContextListener();
 		detachStarlingRenderListener();
 		clearExtraTiles();
 		detachTileExpandTask();
+		if (stage != null && textNormalizeScheduled) {
+			stage.removeEventListener(Event.ENTER_FRAME, onFlushTextNormalize);
+		}
+		textNormalizeScheduled = false;
+		if (hookedScalingRoot != null && textAddedHooked) {
+			hookedScalingRoot.removeEventListener(Event.ADDED, onScalingRootAdded);
+		}
+		hookedScalingRoot = null;
+		textAddedHooked = false;
 		if (stateWatchTask != null) {
 			stateWatchTask.destroy();
 			stateWatchTask = null;
 		}
+		hudAnchor.destroy();
 		restoreOverlayIsolation();
+
+		currentNeedExpand = false;
+		currentKeepSideArt = true;
+		currentHudScale = 1.0;
+		currentHudSpreadRatio = 0.0;
+		targetWorldOffX = 0.0;
+		targetWorldOffY = 0.0;
+		currentStarW = 1920;
+		currentStarH = 1080;
+		currentRenderScale = 1.0;
+		currentUpscalerMode = "off";
+		currentFilterSharpness = 0.0;
+
+		syncPopupCurtain(1920, 1080);
+		syncFadeWash();
+		syncTweenLayerOffset();
+		syncFadeSprite(1920, 1080);
+		syncCutsceneLetterbox(1920, 1080);
+		lastFadeSprite = null;
+		lastCutsceneLb = null;
 
 		if (stage != null) {
 			stage.removeEventListener(Event.RESIZE, onStageResize);
@@ -1306,6 +2218,17 @@ class DisplayScaleManager {
 		detachPainterSyncHook();
 		clearWorldFilter(cachedWorld);
 		unwrapCustomWorld(st);
+		if (worldFilter != null) {
+			clearWorldFilter(worldFilter.target);
+			if (worldFilter != null) {
+				if (!worldFilter.disposed) {
+					worldFilter.dispose();
+				}
+				worldFilter = null;
+			}
+		}
+		activeDeathColorMatrix = null;
+
 		if (cachedWorld != null) {
 			if (cachedWorld.filter != null && cachedWorld.filter.resolution != 1.0) {
 				cachedWorld.filter.resolution = 1.0;
@@ -1353,6 +2276,9 @@ class DisplayScaleManager {
 				facade.scalingRoot.scaleX = s;
 				facade.scalingRoot.scaleY = s;
 			}
+			if (facade != null) {
+				@:privateAccess facade.mViewScale = s;
+			}
 			if (st != null) {
 				st.viewPort = new Rectangle(x, y, w, h);
 				if (stage.window != null && st.stage3D != null) {
@@ -1363,7 +2289,7 @@ class DisplayScaleManager {
 							var dpr = stage.window.scale > 0 ? stage.window.scale : 1.0;
 							var rw = Math.round(w * dpr);
 							var rh = Math.round(h * dpr);
-							st.stage3D.context3D.configureBackBuffer(rw, rh, st.antiAliasing, true, false);
+							st.stage3D.context3D.configureBackBuffer(w, h, st.antiAliasing, true, true);
 							if (customQuadActive) {
 								uploadStage3DQuad(st.stage3D, rw, rh);
 								customQuadActive = false;
@@ -1378,6 +2304,9 @@ class DisplayScaleManager {
 			}
 		}
 
+		sCachedCtx3D = null;
+		sCachedCtxState = null;
+		sCachedState = null;
 		cachedStarling = null;
 		cachedStage3D = null;
 		facade = null;

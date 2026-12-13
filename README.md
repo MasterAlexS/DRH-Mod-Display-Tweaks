@@ -1,18 +1,29 @@
 # Display Tweaks
 
-A mod for [Dungeon Rampage Haxe](https://github.com/Tutez64/Dungeon-Rampage-Haxe) that adds display modes, aspect ratio framing, custom resolutions, adaptive FOV, and world-only Render Scale.
+A mod for [Dungeon Rampage Haxe](https://github.com/Tutez64/Dungeon-Rampage-Haxe) that adds display modes, multi-monitor support with per-monitor profiles, aspect ratio framing, global custom resolutions, Extended View / Adaptive FOV, HUD scaling & ultrawide anchoring, and world-only Render Scale with AMD FSR 1.0 and 9-tap FidelityFX CAS.
 
 <!-- drh:show -->
-Adds full display, aspect ratio, resolution, viewport scaling, and internal Stage3D resolution scaling options for **Dungeon Rampage Haxe** inside **Settings -> MODS** (`Display Tweaks`).
+Adds display mode, per-monitor profile, aspect ratio, global resolution, Extended View Dungeon framing, HUD scaling/anchoring, and world-only Stage3D scaling & upscaling options for **Dungeon Rampage Haxe** inside **Settings -> MODS** (`Display Tweaks`).
 
 ## Features
 
-- **Display Mode**: Starts on **Default** (preserves the game's startup mode only until you choose a mode), then switches cleanly between **Fullscreen**, **Borderless**, and **Windowed** modes (or toggle Fullscreen anytime with **F11** / **Alt+Enter**).
-- **Aspect Ratio**: Ordered by PC display usage (**16:9**, **16:10**, **21:9**, **4:3**, **32:9**, **5:4**, **3:2**, and **1:1**). Dynamically filters available **Resolution** choices and frames the viewport accurately in Fullscreen.
-- **Resolution**: 90 standard resolutions dynamically filtered to match the active Aspect Ratio. Resizes the window cleanly in **Windowed** mode and controls the active framing & internal rendering resolution in **Fullscreen**.
-- **View Option**: Preserved automatically across all display mode and resolution changes:
-  - **Standard** — Crisp `16:9` framing centered inside the active box.
-  - **Adaptive** — Undistorted dungeon camera expansion for `16:10`, `21:9`, `4:3`, `32:9`, `5:4`, `3:2`, and `1:1` while keeping UI sharp and centered.
-  - **Stretch** — Stretches the chosen aspect framing to fill the entire screen/window edge-to-edge without black bars.
-- **Render Scale (`10%` – `200%`)**: Scales the world rendering resolution independently (`10%`–`200%`) while keeping the HUD and Flash UI crisp at native resolution.
+- **Display Mode**: Starts on **Default** (preserves startup mode until changed), then switches between **Fullscreen**, true **Borderless** windowed (Windows; desktop fullscreen fallback on Linux), and **Windowed** (toggle Fullscreen anytime via **F11** / **Alt+Enter**).
+- **Monitor & Per-Monitor Profiles**: Picks the target display (**Auto** or **Monitor 1..N**) for Fullscreen, Borderless, and Windowed centering, adapts cleanly on display hotplug connect/disconnect, and automatically saves/restores all Display Tweaks settings per monitor profile (`monitor_profiles.json`).
+- **Aspect Ratio & Global Resolution**: **16:9**, **16:10**, **21:9**, **4:3**, **32:9**, **5:4**, **3:2**, and **1:1** dynamically filter 90 standard resolutions—sizing **Windowed** mode and controlling global rendering resolution across Town, menus, Flash UI, and Dungeons in **Fullscreen** and **Borderless**.
+- **View Option**:
+  - **Standard** — Crisp `16:9` framing centered inside the viewport.
+  - **Adaptive** — Undistorted Extended View dungeon camera expansion (`mCullRect`, expanded tile visibility, dynamic void-edge filler tiles, full-screen `mFadeWash`, ultimate/cutscene fades, modal curtains, and flicker-free death grayscale) with automatic Dungeon HUD & overlay anchoring.
+  - **Stretch** — Stretches framing edge-to-edge without black bars.
+- **Side Artwork**: Toggles whether background side artwork remains visible outside `16:9` in **Standard** mode.
+- **HUD Scale (`75%` – `125%`)**: Uniformly scales the in-dungeon HUD across both **Original** and **Condensed** layouts (including live mid-dungeon layout switches) while preserving hitboxes, tooltips, world cutout masking, and aligned coin/XP pickup flight animations.
+- **Ultrawide HUD**: Configures horizontal Dungeon HUD placement in ultrawide Extended View (**16:9 Center**, **Safe (50%)**, **Wide (75%)**, or **Full Edges**).
+- **Render Scale (`10%` – `200%`)**: Scales world rendering resolution independently while keeping the HUD and Flash UI crisp at native resolution (automatically hidden when an **AMD FSR 1.0** preset controls scale).
+- **Upscaler & Sharpness (`0%` – `100%`)**:
+  - **Off** — Standard hardware scaling via **Render Scale**.
+  - **AMD FSR 1.0** — **FsrEasuF** (12-tap elliptical Lanczos2) + **FsrRcasF** sharpening (**Ultra Quality** `77%` · **Quality** `67%` · **Balanced** `59%` · **Performance** `50%` · **Ultra Performance** `33%` · **Native** `100%` · **Custom**).
+  - **FidelityFX CAS** — Full 9-tap `ffx_cas.h` Contrast-Adaptive Sharpening tuned to enhance detail without edge clipping or halos.
+
+### Attributions
+- **AMD FidelityFX Super Resolution 1.0** (`FsrEasuF` / `FsrRcasF`) and **FidelityFX CAS** are derived from [AMD GPUOpen FidelityFX](https://github.com/GPUOpen-Effects) under the **MIT License** (`Copyright (c) 2021 Advanced Micro Devices, Inc. All rights reserved.`).
+- AMD, AMD FidelityFX, and AMD FSR are trademarks of Advanced Micro Devices, Inc. This mod is an independent community project and is not affiliated with or endorsed by AMD.
 <!-- /drh:show -->

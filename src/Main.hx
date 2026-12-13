@@ -35,7 +35,7 @@ class Main extends Mod {
 		windowManager = new WindowManager(facade, settingsManager);
 		scaleManager = new DisplayScaleManager(facade, settingsManager, logWarning);
 
-		applyNow(settingsManager.getDisplayMode() != "default");
+		applyNow(settingsManager.getDisplayMode() != "default" || settingsManager.getMonitorIndex() >= 0);
 
 		// Run one extra alignment pass after Starling finishes root/context initialization on boot.
 		deferredReadyFrames = 2;
@@ -118,7 +118,10 @@ class Main extends Mod {
 			windowManager.destroy();
 			windowManager = null;
 		}
-		settingsManager = null;
+		if (settingsManager != null) {
+			settingsManager.dispose();
+			settingsManager = null;
+		}
 		context = null;
 	}
 }

@@ -1,11 +1,11 @@
 {
   "id": "display_tweaks",
   "name": "Display Tweaks",
-  "description": "Fullscreen/Borderless/Windowed, Aspect Ratio filter, custom Resolutions, Adaptive FOV, and Render Scale.",
-  "version": "1.0.1",
+  "description": "Display modes, per-monitor profiles, custom Resolutions, Adaptive FOV, HUD scaling, and AMD FSR 1.0 / CAS.",
+  "version": "2.0.0",
   "author": "MasterAlexS",
-  "api": "1.6.0",
+  "api": "1.7.0",
   "entry": "Main",
   "uses": ["extends"],
-  "drh": "16-19"
+  "drh": "16-20"
 }

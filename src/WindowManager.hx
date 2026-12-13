@@ -1,6 +1,8 @@
 package mods.display_tweaks;
 
 import facade.DBFacade;
+import lime.system.Display;
+import lime.system.System;
 import lime.ui.Window;
 import openfl.display.Stage;
 import openfl.display.StageDisplayState;
@@ -21,7 +23,6 @@ class WindowManager {
 	var f11Down:Bool = false;
 	var applyingMode:Bool = false;
 	var useFullscreenForBorderless:Bool = false;
-	var expectOsFullscreen:Bool = false;
 
 	var initialFullscreen:Bool = false;
 	var initialBorderless:Bool = false;
@@ -31,6 +32,7 @@ class WindowManager {
 	var initialH:Int = 1080;
 
 	var appliedMode:String = "";
+	var appliedMonitor:String = "";
 	var appliedW:Int = 0;
 	var appliedH:Int = 0;
 
@@ -55,7 +57,6 @@ class WindowManager {
 			initialY = win.y;
 			initialW = win.width > 0 ? win.width : 1920;
 			initialH = win.height > 0 ? win.height : 1080;
-			expectOsFullscreen = initialFullscreen;
 		}
 
 		var initMode = settings.getDisplayMode();
@@ -134,11 +135,12 @@ class WindowManager {
 		var inOsFullscreen = currentMode == "fullscreen"
 			|| ((currentMode == "default" || (currentMode == "borderless" && useFullscreenForBorderless))
 				&& win != null && win.fullscreen);
-		if (currentMode == "borderless") {
+		if (currentMode == "borderless" && !useFullscreenForBorderless) {
 			lastNonFullscreenMode = "borderless";
 			settings.setDisplayMode("fullscreen");
 		} else if (inOsFullscreen) {
-			settings.setDisplayMode(lastNonFullscreenMode);
+			var fallbackMode = (useFullscreenForBorderless && lastNonFullscreenMode == "borderless") ? "windowed" : lastNonFullscreenMode;
+			settings.setDisplayMode(fallbackMode);
 		} else {
 			if (currentMode != "default") {
 				lastNonFullscreenMode = currentMode;
@@ -147,10 +149,22 @@ class WindowManager {
 		}
 	}
 
-	inline function enterDesktopFullscreen(win:Window):Void {
+	inline function enterDesktopFullscreen(win:Window, desk:{x:Int, y:Int, width:Int, height:Int}, moveToMonitor:Bool):Void {
+		// Leave OS fullscreen first when switching displays so SDL moves the window onto the target monitor.
+		if (moveToMonitor) {
+			if (stage.displayState != StageDisplayState.NORMAL) {
+				stage.displayState = StageDisplayState.NORMAL;
+			}
+			if (win.fullscreen) {
+				win.fullscreen = false;
+			}
+			if (win.maximized) {
+				win.maximized = false;
+			}
+			win.move(desk.x + 64, desk.y + 64);
+		}
 		// Desktop fullscreen preserves exact monitor EDID timing, supports all aspect ratios
 		// cleanly without GPU stretch, and avoids slow black-screen mode switches.
-		expectOsFullscreen = true;
 		if (win.borderless) {
 			win.borderless = false;
 		}
@@ -178,9 +192,16 @@ class WindowManager {
 			lastNonFullscreenMode = mode;
 		}
 
+		var targetMonitor = settings.getMonitorId();
+		var targetIdx = settings.getMonitorIndex();
+		var curDisp = win.display;
+		var targetDisp = resolveTargetDisplay(win, targetIdx);
+		var monitorDiffers = (targetIdx >= 0 && targetDisp != null && (curDisp == null || curDisp.id != targetDisp.id));
+		var monitorChanged = (appliedMonitor != targetMonitor) || monitorDiffers;
+
 		var useDesktopFs = mode == "fullscreen" || (mode == "borderless" && useFullscreenForBorderless) || (mode == "default" && initialFullscreen);
 
-		if (!force && appliedMode == mode && appliedW == targetW && appliedH == targetH) {
+		if (!force && !monitorChanged && appliedMode == mode && appliedW == targetW && appliedH == targetH) {
 			if (useDesktopFs && win.fullscreen && !win.borderless) {
 				return;
 			}
@@ -195,13 +216,48 @@ class WindowManager {
 		clearPendingVerify();
 		applyingMode = true;
 
-		var desk = getDesktopBounds(win);
+		var desk = getDesktopBounds(win, targetDisp);
 
 		if (mode == "default") {
-			if (initialFullscreen) {
-				enterDesktopFullscreen(win);
+			if (targetIdx >= 0) {
+				if (initialFullscreen) {
+					enterDesktopFullscreen(win, desk, monitorDiffers);
+				} else {
+					var wasFsOrBorderless = win.fullscreen || win.borderless || stage.displayState != StageDisplayState.NORMAL;
+					if (stage.displayState != StageDisplayState.NORMAL) {
+						stage.displayState = StageDisplayState.NORMAL;
+					}
+					if (win.fullscreen) {
+						win.fullscreen = false;
+					}
+					if (win.maximized) {
+						win.maximized = false;
+					}
+					if (win.borderless != initialBorderless) {
+						win.borderless = initialBorderless;
+					}
+					var clamped = clampWindowedSize(initialW, initialH, desk.width, desk.height);
+					var winW = clamped.width;
+					var winH = clamped.height;
+					var posX = desk.x + Math.round((desk.width - winW) * 0.5);
+					var posY = desk.y + Math.round((desk.height - winH) * 0.5);
+					if (!initialBorderless && posY < desk.y + 32) {
+						posY = desk.y + 32;
+					}
+					if (win.width != winW || win.height != winH) {
+						win.resize(winW, winH);
+					}
+					if (win.x != posX || win.y != posY) {
+						win.move(posX, posY);
+					}
+					if (wasFsOrBorderless || monitorDiffers || win.width != winW || win.height != winH) {
+						armPendingVerify(initialBorderless, posX, posY, winW, winH);
+					}
+				}
+			} else if (initialFullscreen) {
+				enterDesktopFullscreen(win, desk, false);
 			} else {
-				expectOsFullscreen = false;
+				var wasFsOrBorderless = win.fullscreen || win.borderless || stage.displayState != StageDisplayState.NORMAL;
 				if (stage.displayState != StageDisplayState.NORMAL) {
 					stage.displayState = StageDisplayState.NORMAL;
 				}
@@ -220,11 +276,13 @@ class WindowManager {
 				if (win.x != initialX || win.y != initialY) {
 					win.move(initialX, initialY);
 				}
+				if (wasFsOrBorderless || win.width != initialW || win.height != initialH || win.x != initialX || win.y != initialY) {
+					armPendingVerify(initialBorderless, initialX, initialY, initialW, initialH);
+				}
 			}
 		} else if (mode == "fullscreen" || (mode == "borderless" && useFullscreenForBorderless)) {
-			enterDesktopFullscreen(win);
+			enterDesktopFullscreen(win, desk, monitorDiffers);
 		} else if (mode == "borderless") {
-			expectOsFullscreen = false;
 			if (stage.displayState != StageDisplayState.NORMAL) {
 				stage.displayState = StageDisplayState.NORMAL;
 			}
@@ -245,7 +303,6 @@ class WindowManager {
 			}
 			armPendingVerify(true, desk.x, desk.y, desk.width, desk.height);
 		} else {
-			expectOsFullscreen = false;
 			// Windowed mode: cleanly leave fullscreen & borderless before sizing/positioning.
 			var wasFullscreenOrBorderless = win.fullscreen || win.borderless || stage.displayState != StageDisplayState.NORMAL;
 			if (stage.displayState != StageDisplayState.NORMAL) {
@@ -284,28 +341,39 @@ class WindowManager {
 		}
 
 		appliedMode = mode;
+		appliedMonitor = targetMonitor;
 		appliedW = targetW;
 		appliedH = targetH;
 		applyingMode = false;
 	}
 
-	function getDesktopBounds(win:Window):{x:Int, y:Int, width:Int, height:Int} {
-		var disp = win.display;
-		if (disp != null) {
-			if (disp.bounds != null && disp.bounds.width > 0 && disp.bounds.height > 0) {
+	function resolveTargetDisplay(win:Window, monitorIdx:Int):Display {
+		if (monitorIdx >= 0) {
+			var d = System.getDisplay(monitorIdx);
+			if (d != null) {
+				return d;
+			}
+		}
+		return win.display;
+	}
+
+	function getDesktopBounds(win:Window, disp:Display):{x:Int, y:Int, width:Int, height:Int} {
+		var d = disp != null ? disp : win.display;
+		if (d != null) {
+			if (d.bounds != null && d.bounds.width > 0 && d.bounds.height > 0) {
 				return {
-					x: Std.int(disp.bounds.x),
-					y: Std.int(disp.bounds.y),
-					width: Std.int(disp.bounds.width),
-					height: Std.int(disp.bounds.height)
+					x: Std.int(d.bounds.x),
+					y: Std.int(d.bounds.y),
+					width: Std.int(d.bounds.width),
+					height: Std.int(d.bounds.height)
 				};
 			}
-			if (disp.currentMode != null && disp.currentMode.width > 0 && disp.currentMode.height > 0) {
+			if (d.currentMode != null && d.currentMode.width > 0 && d.currentMode.height > 0) {
 				return {
 					x: 0,
 					y: 0,
-					width: disp.currentMode.width,
-					height: disp.currentMode.height
+					width: d.currentMode.width,
+					height: d.currentMode.height
 				};
 			}
 		}
@@ -317,7 +385,7 @@ class WindowManager {
 		var h = targetH > 64 ? targetH : 64;
 		// Reserve minimal vertical headroom if window matches desktop height so titlebar stays visible
 		var usableH = deskH > 200 ? deskH - 40 : deskH;
-		if (w <= deskW && h <= deskH) {
+		if (w <= deskW && h <= usableH) {
 			return {width: w, height: h};
 		}
 		var scale = Math.min(deskW / w, usableH / h);
@@ -354,7 +422,9 @@ class WindowManager {
 		}
 		var win = stage.window;
 		var mode = settings.getDisplayMode();
-		if (mode == "fullscreen" || mode == "default" || (mode == "borderless" && useFullscreenForBorderless)) {
+		if (mode == "fullscreen"
+			|| (mode == "default" && initialFullscreen)
+			|| (mode == "borderless" && useFullscreenForBorderless)) {
 			return;
 		}
 		applyingMode = true;
