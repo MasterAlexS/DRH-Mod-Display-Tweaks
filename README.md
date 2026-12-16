@@ -9,7 +9,7 @@ Adds display mode, per-monitor profile, aspect ratio, global resolution, Extende
 
 - **Display Mode**: Starts on **Default** (preserves startup mode until changed), then switches between **Fullscreen**, true **Borderless** windowed (Windows; desktop fullscreen fallback on Linux), and **Windowed** (toggle Fullscreen anytime via **F11** / **Alt+Enter**).
 - **Monitor & Per-Monitor Profiles**: Picks the target display (**Auto** or **Monitor 1..N**) for Fullscreen, Borderless, and Windowed centering, adapts cleanly on display hotplug connect/disconnect, and automatically saves/restores all Display Tweaks settings per monitor profile (`monitor_profiles.json`).
-- **Aspect Ratio & Global Resolution**: **16:9**, **16:10**, **21:9**, **4:3**, **32:9**, **5:4**, **3:2**, and **1:1** dynamically filter 90 standard resolutions—sizing **Windowed** mode and controlling global rendering resolution across Town, menus, Flash UI, and Dungeons in **Fullscreen** and **Borderless**.
+- **Aspect Ratio & Global Resolution**: Automatically detects your monitor's native aspect ratio and resolution on first launch and reset, with **16:9**, **16:10**, **21:9**, **4:3**, **32:9**, **5:4**, **3:2**, and **1:1** dynamically filtering 90+ resolutions—sizing **Windowed** mode and controlling global rendering resolution across Town, menus, Flash UI, and Dungeons in **Fullscreen** and **Borderless**.
 - **View Option**:
   - **Standard** — Crisp `16:9` framing centered inside the viewport.
   - **Adaptive** — Undistorted Extended View dungeon camera expansion (`mCullRect`, expanded tile visibility, dynamic void-edge filler tiles, full-screen `mFadeWash`, ultimate/cutscene fades, modal curtains, and flicker-free death grayscale) with automatic Dungeon HUD & overlay anchoring.

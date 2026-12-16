@@ -8,6 +8,7 @@ import mods.api.Context;
 import mods.api.settings.Choice;
 import mods.api.settings.Flag;
 import mods.api.settings.Slider;
+import openfl.Lib;
 import openfl.display.DisplayObject;
 import openfl.display.DisplayObjectContainer;
 import openfl.events.Event;
@@ -188,6 +189,9 @@ class SettingsManager {
 	var resByAspect:Map<String, Array<ResolutionEntry>>;
 	var aspectFloatById:Map<String, Float>;
 	var lastResByAspect:Map<String, String>;
+	var declaredResValues:Map<String, Bool>;
+	var defaultAspectId:String = "16:9";
+	var defaultResValue:String = "1920x1080";
 
 	var cachedMonitorId:String = "auto";
 	var cachedMonitorIndex:Int = -1;
@@ -236,6 +240,7 @@ class SettingsManager {
 		resByAspect = new Map<String, Array<ResolutionEntry>>();
 		aspectFloatById = new Map<String, Float>();
 		lastResByAspect = new Map<String, String>();
+		declaredResValues = new Map<String, Bool>();
 
 		for (ar in ASPECT_RATIOS) {
 			aspectFloatById.set(ar.value, ar.ratio);
@@ -249,7 +254,123 @@ class SettingsManager {
 			}
 		}
 
+		registerConnectedDisplayResolutions();
+		var startDisp = getStartupDisplay();
+		var startSize = getDisplayNativeSize(startDisp);
+		var startEntry = ensureResolutionEntry(startSize.w, startSize.h, true);
+		if (startEntry != null) {
+			defaultAspectId = startEntry.aspectId;
+			defaultResValue = startEntry.value;
+		} else {
+			defaultAspectId = findClosestAspectId(startSize.w, startSize.h);
+			var startList = resByAspect.get(defaultAspectId);
+			if (startList != null && startList.length > 0) {
+				defaultResValue = pickLargestFitting(startList, startSize.w, startSize.h).value;
+			}
+		}
+
 		registerSettings();
+	}
+
+	function getStartupDisplay():Null<Display> {
+		if (Lib.current != null && Lib.current.stage != null && Lib.current.stage.window != null) {
+			var d = Lib.current.stage.window.display;
+			if (d != null) {
+				return d;
+			}
+		}
+		return System.getDisplay(0);
+	}
+
+	function getDisplayNativeSize(disp:Null<Display>):{w:Int, h:Int} {
+		if (disp != null) {
+			if (disp.currentMode != null && disp.currentMode.width > 0 && disp.currentMode.height > 0) {
+				return {w: disp.currentMode.width, h: disp.currentMode.height};
+			}
+			if (disp.bounds != null && disp.bounds.width > 0 && disp.bounds.height > 0) {
+				return {w: Std.int(disp.bounds.width), h: Std.int(disp.bounds.height)};
+			}
+		}
+		return {w: 1920, h: 1080};
+	}
+
+	function findClosestAspectId(w:Int, h:Int):String {
+		var ratio = h > 0 ? (w / h) : (16.0 / 9.0);
+		var bestId = "16:9";
+		var bestDiff = 1e9;
+		for (ar in ASPECT_RATIOS) {
+			var diff = Math.abs(ratio - ar.ratio);
+			if (diff < bestDiff) {
+				bestDiff = diff;
+				bestId = ar.value;
+			}
+		}
+		return bestId;
+	}
+
+	function ensureResolutionEntry(w:Int, h:Int, allowDynamicInsert:Bool):Null<ResolutionEntry> {
+		if (w < 320 || h < 240) {
+			return null;
+		}
+		var val = w + "x" + h;
+		var existing = resByValue.get(val);
+		if (existing != null) {
+			return existing;
+		}
+		if (!allowDynamicInsert) {
+			return null;
+		}
+		var arId = findClosestAspectId(w, h);
+		var entry:ResolutionEntry = {
+			value: val,
+			label: val,
+			width: w,
+			height: h,
+			aspectId: arId
+		};
+		resByValue.set(val, entry);
+		var list = resByAspect.get(arId);
+		if (list != null) {
+			var inserted = false;
+			for (i in 0...list.length) {
+				var cur = list[i];
+				if (entry.width < cur.width || (entry.width == cur.width && entry.height < cur.height)) {
+					list.insert(i, entry);
+					inserted = true;
+					break;
+				}
+			}
+			if (!inserted) {
+				list.push(entry);
+			}
+		}
+		return entry;
+	}
+
+	function registerConnectedDisplayResolutions():Void {
+		var count = probeDisplayCount();
+		for (i in 0...count) {
+			var d = System.getDisplay(i);
+			if (d != null) {
+				var sz = getDisplayNativeSize(d);
+				ensureResolutionEntry(sz.w, sz.h, true);
+			}
+		}
+		var sd = getStartupDisplay();
+		if (sd != null) {
+			var ssz = getDisplayNativeSize(sd);
+			ensureResolutionEntry(ssz.w, ssz.h, true);
+		}
+	}
+
+	static function pickLargestFitting(list:Array<ResolutionEntry>, maxW:Int, maxH:Int):ResolutionEntry {
+		var best:ResolutionEntry = list[0];
+		for (item in list) {
+			if (item.width <= maxW && item.height <= maxH) {
+				best = item;
+			}
+		}
+		return best;
 	}
 
 	function registerSettings():Void {
@@ -274,15 +395,24 @@ class SettingsManager {
 			aspectChoices.push({value: ar.value, label: ar.label});
 		}
 		aspectRatioChoice = context.settings.choice("aspect_ratio", "Aspect Ratio",
-			"Aspect ratio used to filter Resolutions and frame the viewport.", aspectChoices, "16:9");
+			"Aspect ratio used to filter Resolutions and frame the viewport.", aspectChoices, defaultAspectId);
 
-		// Register ALL resolutions here so stored values load safely and Reset All Settings keeps "1920X1080" as defaultValue.
+		// Register all resolutions (including connected monitor native sizes) so stored values load safely
+		// and Reset All Settings keeps the startup monitor's native aspect ratio & resolution as defaults.
 		var allResChoices:Array<Dynamic> = [];
-		for (entry in ALL_RESOLUTIONS) {
-			allResChoices.push({value: entry.value, label: entry.label});
+		for (ar in ASPECT_RATIOS) {
+			var list = resByAspect.get(ar.value);
+			if (list != null) {
+				for (entry in list) {
+					if (!declaredResValues.exists(entry.value)) {
+						declaredResValues.set(entry.value, true);
+						allResChoices.push({value: entry.value, label: entry.label});
+					}
+				}
+			}
 		}
 		resolutionChoice = context.settings.choice("resolution", "Resolution",
-			"Sets Windowed size, or render resolution in Fullscreen and Borderless.", allResChoices, "1920x1080");
+			"Sets Windowed size, or render resolution in Fullscreen and Borderless.", allResChoices, defaultResValue);
 
 		viewOptionChoice = context.settings.choice("view_option", "View Option",
 			"Viewport scaling: Standard (16:9), Adaptive (FOV), or Stretch.", [
@@ -507,20 +637,21 @@ class SettingsManager {
 
 		var dm = Std.isOfType(dmRaw, String) && isValidDisplayMode(cast dmRaw) ? (cast dmRaw : String) : displayModeChoice.value;
 		var ar = Std.isOfType(arRaw, String) && aspectFloatById.exists(cast arRaw) ? (cast arRaw : String) : aspectRatioChoice.value;
-		var res:String = Std.isOfType(resRaw, String) && resByValue.exists(cast resRaw) ? (cast resRaw : String) : null;
+		var res:String = Std.isOfType(resRaw, String) && resByValue.exists(cast resRaw) && declaredResValues.exists(cast resRaw)
+			? (cast resRaw : String) : null;
 		if (res != null) {
 			var resEntry = resByValue.get(res);
 			if (resEntry != null && resEntry.aspectId != ar) {
 				if (Std.isOfType(arRaw, String) && aspectFloatById.exists(cast arRaw)) {
 					var filtered = resByAspect.get(ar);
-					res = (filtered != null && filtered.length > 0) ? pickBestResolution(ar, filtered) : "1920x1080";
+					res = (filtered != null && filtered.length > 0) ? pickBestResolution(ar, filtered) : defaultResValue;
 				} else {
 					ar = resEntry.aspectId;
 				}
 			}
 		} else {
 			var filtered = resByAspect.get(ar);
-			res = (filtered != null && filtered.length > 0) ? pickBestResolution(ar, filtered) : "1920x1080";
+			res = (filtered != null && filtered.length > 0) ? pickBestResolution(ar, filtered) : defaultResValue;
 		}
 
 		var view = Std.isOfType(viewRaw, String) && isValidViewOption(cast viewRaw) ? (cast viewRaw : String) : viewOptionChoice.value;
@@ -573,7 +704,7 @@ class SettingsManager {
 			}
 		} catch (e:Dynamic) {
 			if (context != null) {
-				context.log.warn("loadMonitorProfiles failed: " + Std.string(e));
+				context.log("loadMonitorProfiles failed: " + Std.string(e));
 			}
 		}
 	}
@@ -606,7 +737,7 @@ class SettingsManager {
 			File.saveContent(path, Json.stringify(out, null, "\t"));
 		} catch (e:Dynamic) {
 			if (context != null) {
-				context.log.warn("saveMonitorProfiles failed: " + Std.string(e));
+				context.log("saveMonitorProfiles failed: " + Std.string(e));
 			}
 		}
 	}
@@ -651,7 +782,8 @@ class SettingsManager {
 			}
 
 			var targetAr = aspectFloatById.exists(profile.aspect_ratio) ? profile.aspect_ratio : aspectRatioChoice.value;
-			var targetRes = resByValue.exists(profile.resolution) ? profile.resolution : null;
+			var targetRes:Null<String> = (resByValue.exists(profile.resolution) && declaredResValues.exists(profile.resolution))
+				? profile.resolution : null;
 			var resEntry = targetRes != null ? resByValue.get(targetRes) : null;
 			if (resEntry != null && resEntry.aspectId != targetAr) {
 				var filtered = resByAspect.get(targetAr);
@@ -665,7 +797,7 @@ class SettingsManager {
 			if (aspectRatioChoice.value != targetAr) {
 				aspectRatioChoice.value = targetAr;
 			}
-			if (resolutionChoice.value != targetRes) {
+			if (resolutionChoice.value != targetRes && declaredResValues.exists(targetRes)) {
 				resolutionChoice.value = targetRes;
 			}
 			lastResByAspect.set(aspectRatioChoice.value, resolutionChoice.value);
@@ -699,9 +831,53 @@ class SettingsManager {
 			}
 		} catch (e:Dynamic) {
 			if (context != null) {
-				context.log.warn("applyMonitorProfile failed: " + Std.string(e));
+				context.log("applyMonitorProfile failed: " + Std.string(e));
 			}
 		}
+		updatingResolution = false;
+		applyingMonitorProfile = false;
+	}
+
+	function resolveDisplayForMonitorId(monId:String):Null<Display> {
+		if (monId != null && monId != "auto") {
+			var idx = Std.parseInt(monId);
+			if (idx != null && idx >= 0) {
+				var d = System.getDisplay(idx);
+				if (d != null) {
+					return d;
+				}
+			}
+		}
+		return getStartupDisplay();
+	}
+
+	function detectAndApplyMonitorDefaults(monId:String):Void {
+		var disp = resolveDisplayForMonitorId(monId);
+		var sz = getDisplayNativeSize(disp);
+		var entry = resByValue.get(sz.w + "x" + sz.h);
+		var targetAr = entry != null ? entry.aspectId : findClosestAspectId(sz.w, sz.h);
+		var targetRes:Null<String> = (entry != null && declaredResValues.exists(entry.value)) ? entry.value : null;
+		if (targetRes == null) {
+			var filtered = resByAspect.get(targetAr);
+			if (filtered != null && filtered.length > 0) {
+				var declaredFiltered = [for (it in filtered) if (declaredResValues.exists(it.value)) it];
+				if (declaredFiltered.length > 0) {
+					targetRes = pickLargestFitting(declaredFiltered, sz.w, sz.h).value;
+				}
+			}
+		}
+		if (targetRes == null) {
+			targetRes = defaultResValue;
+		}
+		applyingMonitorProfile = true;
+		updatingResolution = true;
+		if (aspectRatioChoice.value != targetAr) {
+			aspectRatioChoice.value = targetAr;
+		}
+		if (resolutionChoice.value != targetRes && declaredResValues.exists(targetRes)) {
+			resolutionChoice.value = targetRes;
+		}
+		lastResByAspect.set(aspectRatioChoice.value, resolutionChoice.value);
 		updatingResolution = false;
 		applyingMonitorProfile = false;
 	}
@@ -728,9 +904,15 @@ class SettingsManager {
 					scheduleSettingsListRefresh();
 				}
 			} else {
+				detectAndApplyMonitorDefaults(newMon);
+				updateResolutionChoices(aspectRatioChoice.value, false);
 				refreshCachedMetrics();
+				syncFilterVisibility();
 				monitorProfiles.set(newMon, captureCurrentProfile());
 				saveMonitorProfiles();
+				if (findOpenSettingsPopup() != null) {
+					scheduleSettingsListRefresh();
+				}
 			}
 		} else {
 			refreshCachedMetrics();
@@ -1473,7 +1655,9 @@ class SettingsManager {
 			if (def != null && def.choices != null) {
 				def.choices.length = 0;
 				for (item in filtered) {
-					def.choices.push(new SettingChoice(item.label.toUpperCase(), null, null, false));
+					if (declaredResValues.exists(item.value)) {
+						def.choices.push(new SettingChoice(item.label.toUpperCase(), null, null, false));
+					}
 				}
 			}
 		}
@@ -1490,7 +1674,7 @@ class SettingsManager {
 		}
 
 		var nextRes = pickBestResolution(ratio, filtered);
-		if (nextRes != current) {
+		if (nextRes != current && declaredResValues.exists(nextRes)) {
 			updatingResolution = true;
 			resolutionChoice.value = nextRes;
 			updatingResolution = false;
@@ -1502,10 +1686,30 @@ class SettingsManager {
 		}
 	}
 
+	function getTargetMonitorSize():{w:Int, h:Int} {
+		var disp:Display = null;
+		if (cachedMonitorIndex >= 0) {
+			disp = System.getDisplay(cachedMonitorIndex);
+		}
+		if (disp == null && facade != null && facade.stageRef != null && facade.stageRef.window != null) {
+			disp = facade.stageRef.window.display;
+		}
+		return getDisplayNativeSize(disp);
+	}
+
 	function pickBestResolution(ratio:String, filtered:Array<ResolutionEntry>):String {
+		var declaredFiltered = [for (item in filtered) if (declaredResValues.exists(item.value)) item];
+		var pool = declaredFiltered.length > 0 ? declaredFiltered : filtered;
+
 		var remembered = lastResByAspect.get(ratio);
-		if (remembered != null && containsValue(filtered, remembered)) {
+		if (remembered != null && containsValue(pool, remembered)) {
 			return remembered;
+		}
+
+		var monSize = getTargetMonitorSize();
+		var monVal = monSize.w + "x" + monSize.h;
+		if (containsValue(pool, monVal)) {
+			return monVal;
 		}
 
 		var defaultPref = switch (ratio) {
@@ -1517,36 +1721,18 @@ class SettingsManager {
 			case "5:4": "1280x1024";
 			case "3:2": "2160x1440";
 			case "1:1": "720x720";
-			default: filtered[0].value;
+			default: pool[0].value;
 		};
 
-		// Clamp preference to target monitor bounds so Windowed defaults never exceed desktop
-		var maxW = 1920;
-		var maxH = 1080;
-		var disp:Display = null;
-		if (cachedMonitorIndex >= 0) {
-			disp = System.getDisplay(cachedMonitorIndex);
-		}
-		if (disp == null && facade != null && facade.stageRef != null && facade.stageRef.window != null) {
-			disp = facade.stageRef.window.display;
-		}
-		if (disp != null && disp.bounds != null && disp.bounds.width > 0 && disp.bounds.height > 0) {
-			maxW = Std.int(disp.bounds.width);
-			maxH = Std.int(disp.bounds.height);
-		}
+		var maxW = monSize.w;
+		var maxH = monSize.h;
 
 		var prefEntry = resByValue.get(defaultPref);
-		if (prefEntry != null && prefEntry.width <= maxW && prefEntry.height <= maxH) {
+		if (prefEntry != null && containsValue(pool, defaultPref) && prefEntry.width <= maxW && prefEntry.height <= maxH) {
 			return defaultPref;
 		}
 
-		var best:ResolutionEntry = filtered[0];
-		for (item in filtered) {
-			if (item.width <= maxW && item.height <= maxH) {
-				best = item;
-			}
-		}
-		return best.value;
+		return pickLargestFitting(pool, maxW, maxH).value;
 	}
 
 	inline function containsValue(list:Array<ResolutionEntry>, value:String):Bool {
@@ -1565,17 +1751,26 @@ class SettingsManager {
 		var parsedIdx = cachedMonitorId == "auto" ? null : Std.parseInt(cachedMonitorId);
 		cachedMonitorIndex = (parsedIdx != null && parsedIdx >= 0) ? parsedIdx : -1;
 
-		var entry = resByValue.get(resolutionChoice.value);
+		var resVal = resolutionChoice != null ? resolutionChoice.value : defaultResValue;
+		var entry = resByValue.get(resVal);
+		if (entry == null) {
+			entry = resByValue.get(defaultResValue);
+		}
 		if (entry != null) {
 			cachedWidth = entry.width;
 			cachedHeight = entry.height;
 		} else {
-			cachedWidth = 1920;
-			cachedHeight = 1080;
+			var mon = getTargetMonitorSize();
+			cachedWidth = mon.w;
+			cachedHeight = mon.h;
 		}
 
+		// Use the selected resolution's exact aspect ratio when available so non-exact ratios like 3440x1440 or 1366x768
+		// fill their native aspect cleanly without a pixel mismatch triggering offscreen/backbuffer scaling.
 		var ratioVal = aspectFloatById.get(aspectRatioChoice.value);
-		cachedAspect = ratioVal != null ? ratioVal : (cachedWidth / cachedHeight);
+		cachedAspect = (cachedWidth > 0 && cachedHeight > 0)
+			? (cachedWidth / cachedHeight)
+			: (ratioVal != null ? ratioVal : (16.0 / 9.0));
 		cachedKeepSideArt = keepSideArtFlag != null ? keepSideArtFlag.value : true;
 		cachedHudScale = hudScaleSlider != null ? Math.max(0.75, Math.min(1.25, hudScaleSlider.value / 100.0)) : 1.0;
 		cachedHudUltrawide = hudUltrawideChoice != null ? hudUltrawideChoice.value : "center";

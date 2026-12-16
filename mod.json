@@ -2,10 +2,10 @@
   "id": "display_tweaks",
   "name": "Display Tweaks",
   "description": "Display modes, per-monitor profiles, custom Resolutions, Adaptive FOV, HUD scaling, and AMD FSR 1.0 / CAS.",
-  "version": "2.0.0",
+  "version": "2.0.1",
   "author": "MasterAlexS",
-  "api": "1.7.0",
+  "api": "1.7.1",
   "entry": "Main",
   "uses": ["extends"],
-  "drh": "16-20"
+  "drh": "16-21"
 }
