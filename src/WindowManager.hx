@@ -2,6 +2,7 @@ package mods.display_tweaks;
 
 import facade.DBFacade;
 import lime.system.Display;
+import lime.system.DisplayMode;
 import lime.system.System;
 import lime.ui.Window;
 import openfl.display.Stage;
@@ -17,6 +18,8 @@ class WindowManager {
 	var facade:DBFacade;
 	var stage:Stage;
 	var settings:SettingsManager;
+	var logFn:Null<String->Void>;
+	var listenersAttached:Bool = false;
 
 	var lastNonFullscreenMode:String = "windowed";
 	var altEnterDown:Bool = false;
@@ -33,6 +36,11 @@ class WindowManager {
 
 	var appliedMode:String = "";
 	var appliedMonitor:String = "";
+	var appliedRefreshRate:String = "auto";
+	var exclusiveModeActive:Bool = false;
+	var appliedModeW:Int = 0;
+	var appliedModeH:Int = 0;
+	var appliedModeHz:Int = 0;
 	var appliedW:Int = 0;
 	var appliedH:Int = 0;
 
@@ -43,11 +51,16 @@ class WindowManager {
 	var expectW:Int = 0;
 	var expectH:Int = 0;
 
-	public function new(facade:DBFacade, settings:SettingsManager) {
+	public function new(facade:DBFacade, settings:SettingsManager, ?logFn:String->Void) {
 		this.facade = facade;
 		this.stage = facade.stageRef;
 		this.settings = settings;
+		this.logFn = logFn;
 		useFullscreenForBorderless = Sys.systemName() == "Linux";
+
+		if (settings != null && settings.isMobile) {
+			return;
+		}
 
 		var win = stage != null ? stage.window : null;
 		if (win != null) {
@@ -74,6 +87,7 @@ class WindowManager {
 		stage.addEventListener(KeyboardEvent.KEY_UP, onKeyUp, false, 2000);
 		stage.addEventListener(Event.DEACTIVATE, onStageDeactivate);
 		stage.addEventListener(FullScreenEvent.FULL_SCREEN, onExternalFullScreen);
+		listenersAttached = true;
 	}
 
 	function onStageDeactivate(_:Event):Void {
@@ -179,8 +193,166 @@ class WindowManager {
 		}
 	}
 
+	function findBestDisplayMode(disp:Null<Display>, targetHz:Int, targetW:Int, targetH:Int):Null<DisplayMode> {
+		if (disp == null || disp.supportedModes == null || targetHz <= 0) {
+			return null;
+		}
+		var natW = 0;
+		var natH = 0;
+		var prefFmt:Dynamic = null;
+		if (disp.currentMode != null && disp.currentMode.width > 0 && disp.currentMode.height > 0) {
+			natW = disp.currentMode.width;
+			natH = disp.currentMode.height;
+			prefFmt = disp.currentMode.pixelFormat;
+		} else if (disp.bounds != null && disp.bounds.width > 0 && disp.bounds.height > 0) {
+			natW = Std.int(disp.bounds.width);
+			natH = Std.int(disp.bounds.height);
+		}
+
+		var bestNative:Null<DisplayMode> = null;
+		var bestRequested:Null<DisplayMode> = null;
+		var bestLargest:Null<DisplayMode> = null;
+		var bestLargestArea:Int = -1;
+
+		for (m in disp.supportedModes) {
+			if (m == null || m.refreshRate != targetHz || m.width <= 0 || m.height <= 0) {
+				continue;
+			}
+			var sameFmt = (prefFmt != null && m.pixelFormat == prefFmt);
+			if (natW > 0 && natH > 0 && m.width == natW && m.height == natH) {
+				if (bestNative == null || (sameFmt && bestNative.pixelFormat != prefFmt)) {
+					bestNative = m;
+				}
+			}
+			if (targetW > 0 && targetH > 0 && m.width == targetW && m.height == targetH) {
+				if (bestRequested == null || (sameFmt && bestRequested.pixelFormat != prefFmt)) {
+					bestRequested = m;
+				}
+			}
+			var area = m.width * m.height;
+			if (area > bestLargestArea || (area == bestLargestArea && sameFmt && (bestLargest == null || bestLargest.pixelFormat != prefFmt))) {
+				bestLargestArea = area;
+				bestLargest = m;
+			}
+		}
+		if (bestNative != null) {
+			return bestNative;
+		}
+		if (bestRequested != null) {
+			return bestRequested;
+		}
+		return bestLargest;
+	}
+
+	function clearExclusiveDisplayMode(win:Window):Void {
+		if (win == null || (!exclusiveModeActive && appliedRefreshRate == "auto")) {
+			return;
+		}
+		try {
+			win.displayMode = null;
+		} catch (e:Dynamic) {
+			if (logFn != null) {
+				logFn("displayMode reset skipped: " + Std.string(e));
+			}
+		}
+		try {
+			win.minimizeOnFocusLoss = true;
+		} catch (e:Dynamic) {
+			if (logFn != null) {
+				logFn("minimizeOnFocusLoss restore skipped: " + Std.string(e));
+			}
+		}
+		exclusiveModeActive = false;
+		appliedModeW = 0;
+		appliedModeH = 0;
+		appliedModeHz = 0;
+	}
+
+	function notifyGameFrameRates(hz:Int):Void {
+		if (facade == null || facade.displayTimingSettings == null || facade.displayTimingSettings.frameRates == null || hz <= 0) {
+			return;
+		}
+		try {
+			if (facade.displayTimingSettings.frameRates.rememberMonitor(hz * 1.0)) {
+				@:privateAccess facade.displayTimingSettings.notify("fps");
+			}
+		} catch (e:Dynamic) {
+			if (logFn != null) {
+				logFn("frameRates notify skipped: " + Std.string(e));
+			}
+		}
+	}
+
+	function enterFullscreenWithRefresh(win:Window, targetDisp:Null<Display>, desk:{x:Int, y:Int, width:Int, height:Int},
+			moveToMonitor:Bool, targetRefresh:String, targetW:Int, targetH:Int):Void {
+		var targetHz:Null<Int> = (targetRefresh != null && targetRefresh != "auto") ? Std.parseInt(targetRefresh) : null;
+		if (targetHz != null && targetHz > 0) {
+			var matched = findBestDisplayMode(targetDisp, targetHz, targetW, targetH);
+			if (matched != null) {
+				if (moveToMonitor) {
+					clearExclusiveDisplayMode(win);
+					if (stage.displayState != StageDisplayState.NORMAL) {
+						stage.displayState = StageDisplayState.NORMAL;
+					}
+					if (win.fullscreen) {
+						win.fullscreen = false;
+					}
+					if (win.maximized) {
+						win.maximized = false;
+					}
+					win.move(desk.x + 64, desk.y + 64);
+				}
+				var modeDiffers = !exclusiveModeActive || moveToMonitor
+					|| appliedModeW != matched.width || appliedModeH != matched.height || appliedModeHz != matched.refreshRate
+					|| !win.fullscreen;
+				if (modeDiffers) {
+					if (win.borderless) {
+						win.borderless = false;
+					}
+					if (win.maximized) {
+						win.maximized = false;
+					}
+					try {
+						win.minimizeOnFocusLoss = false;
+					} catch (_:Dynamic) {}
+					var modeSetOk = false;
+					try {
+						win.displayMode = matched;
+						modeSetOk = true;
+					} catch (e:Dynamic) {
+						if (logFn != null) {
+							logFn("displayMode switch skipped (" + targetHz + " Hz): " + Std.string(e));
+						}
+					}
+					if (!modeSetOk) {
+						clearExclusiveDisplayMode(win);
+						enterDesktopFullscreen(win, desk, false);
+						return;
+					}
+					if (stage.displayState != StageDisplayState.FULL_SCREEN_INTERACTIVE) {
+						stage.displayState = StageDisplayState.FULL_SCREEN_INTERACTIVE;
+					}
+					if (!win.fullscreen) {
+						win.fullscreen = true;
+					}
+					exclusiveModeActive = true;
+					appliedModeW = matched.width;
+					appliedModeH = matched.height;
+					appliedModeHz = matched.refreshRate;
+					notifyGameFrameRates(matched.refreshRate);
+				}
+				return;
+			}
+			if (logFn != null && appliedRefreshRate != targetRefresh) {
+				logFn("No DisplayMode matched " + targetHz + " Hz; using desktop fullscreen.");
+			}
+		}
+		clearExclusiveDisplayMode(win);
+		enterDesktopFullscreen(win, desk, moveToMonitor);
+	}
+
 	public function applyWindowMode(mode:String, targetW:Int, targetH:Int, force:Bool = false):Void {
-		if (stage == null) {
+		if (settings == null || settings.isMobile || stage == null) {
 			return;
 		}
 		var win:Window = stage.window;
@@ -199,9 +371,33 @@ class WindowManager {
 		var monitorDiffers = (targetIdx >= 0 && targetDisp != null && (curDisp == null || curDisp.id != targetDisp.id));
 		var monitorChanged = (appliedMonitor != targetMonitor) || monitorDiffers;
 
+		var targetRefresh = settings.getRefreshRate();
+		if (targetRefresh == null || targetRefresh.length == 0) {
+			targetRefresh = "auto";
+		}
+		var targetHz:Null<Int> = (mode == "fullscreen" && targetRefresh != "auto") ? Std.parseInt(targetRefresh) : null;
+		var matchedMode:Null<DisplayMode> = (mode == "fullscreen" && targetHz != null && targetHz > 0)
+			? findBestDisplayMode(targetDisp, targetHz, targetW, targetH)
+			: null;
+		var refreshChanged = false;
+		if (mode == "fullscreen") {
+			if (appliedRefreshRate != targetRefresh) {
+				refreshChanged = true;
+			} else if (matchedMode != null) {
+				refreshChanged = !exclusiveModeActive
+					|| appliedModeW != matchedMode.width
+					|| appliedModeH != matchedMode.height
+					|| appliedModeHz != matchedMode.refreshRate;
+			} else if (exclusiveModeActive) {
+				refreshChanged = true;
+			}
+		} else {
+			refreshChanged = exclusiveModeActive || appliedRefreshRate != "auto";
+		}
+
 		var useDesktopFs = mode == "fullscreen" || (mode == "borderless" && useFullscreenForBorderless) || (mode == "default" && initialFullscreen);
 
-		if (!force && !monitorChanged && appliedMode == mode && appliedW == targetW && appliedH == targetH) {
+		if (!force && !monitorChanged && !refreshChanged && appliedMode == mode && appliedW == targetW && appliedH == targetH) {
 			if (useDesktopFs && win.fullscreen && !win.borderless) {
 				return;
 			}
@@ -217,8 +413,11 @@ class WindowManager {
 		applyingMode = true;
 
 		var desk = getDesktopBounds(win, targetDisp);
+		var dpiScale = getDpiScale(win);
+		var titleClearance = Math.round(32 * dpiScale);
 
 		if (mode == "default") {
+			clearExclusiveDisplayMode(win);
 			if (targetIdx >= 0) {
 				if (initialFullscreen) {
 					enterDesktopFullscreen(win, desk, monitorDiffers);
@@ -236,13 +435,13 @@ class WindowManager {
 					if (win.borderless != initialBorderless) {
 						win.borderless = initialBorderless;
 					}
-					var clamped = clampWindowedSize(initialW, initialH, desk.width, desk.height);
+					var clamped = clampWindowedSize(initialW, initialH, desk.width, desk.height, dpiScale);
 					var winW = clamped.width;
 					var winH = clamped.height;
 					var posX = desk.x + Math.round((desk.width - winW) * 0.5);
 					var posY = desk.y + Math.round((desk.height - winH) * 0.5);
-					if (!initialBorderless && posY < desk.y + 32) {
-						posY = desk.y + 32;
+					if (!initialBorderless && posY < desk.y + titleClearance) {
+						posY = desk.y + titleClearance;
 					}
 					if (win.width != winW || win.height != winH) {
 						win.resize(winW, winH);
@@ -280,9 +479,13 @@ class WindowManager {
 					armPendingVerify(initialBorderless, initialX, initialY, initialW, initialH);
 				}
 			}
-		} else if (mode == "fullscreen" || (mode == "borderless" && useFullscreenForBorderless)) {
+		} else if (mode == "fullscreen") {
+			enterFullscreenWithRefresh(win, targetDisp, desk, monitorDiffers, targetRefresh, targetW, targetH);
+		} else if (mode == "borderless" && useFullscreenForBorderless) {
+			clearExclusiveDisplayMode(win);
 			enterDesktopFullscreen(win, desk, monitorDiffers);
 		} else if (mode == "borderless") {
+			clearExclusiveDisplayMode(win);
 			if (stage.displayState != StageDisplayState.NORMAL) {
 				stage.displayState = StageDisplayState.NORMAL;
 			}
@@ -304,6 +507,7 @@ class WindowManager {
 			armPendingVerify(true, desk.x, desk.y, desk.width, desk.height);
 		} else {
 			// Windowed mode: cleanly leave fullscreen & borderless before sizing/positioning.
+			clearExclusiveDisplayMode(win);
 			var wasFullscreenOrBorderless = win.fullscreen || win.borderless || stage.displayState != StageDisplayState.NORMAL;
 			if (stage.displayState != StageDisplayState.NORMAL) {
 				stage.displayState = StageDisplayState.NORMAL;
@@ -319,15 +523,15 @@ class WindowManager {
 				win.maximized = false;
 			}
 
-			var clamped = clampWindowedSize(targetW, targetH, desk.width, desk.height);
+			var clamped = clampWindowedSize(targetW, targetH, desk.width, desk.height, dpiScale);
 			var winW = clamped.width;
 			var winH = clamped.height;
 
 			var posX = desk.x + Math.round((desk.width - winW) * 0.5);
 			var posY = desk.y + Math.round((desk.height - winH) * 0.5);
-			// SDL positions client area (top excluding OS titlebar); ensure at least 32px clearance so titlebar stays draggable.
-			if (posY < desk.y + 32) {
-				posY = desk.y + 32;
+			// SDL positions client area (top excluding OS titlebar); scale clearance by DPI so titlebar stays draggable.
+			if (posY < desk.y + titleClearance) {
+				posY = desk.y + titleClearance;
 			}
 
 			if (win.width != winW || win.height != winH) {
@@ -342,6 +546,7 @@ class WindowManager {
 
 		appliedMode = mode;
 		appliedMonitor = targetMonitor;
+		appliedRefreshRate = mode == "fullscreen" ? targetRefresh : "auto";
 		appliedW = targetW;
 		appliedH = targetH;
 		applyingMode = false;
@@ -380,11 +585,17 @@ class WindowManager {
 		return {x: 0, y: 0, width: 1920, height: 1080};
 	}
 
-	function clampWindowedSize(targetW:Int, targetH:Int, deskW:Int, deskH:Int):{width:Int, height:Int} {
+	static inline function getDpiScale(win:Null<Window>):Float {
+		var s = (win != null && win.scale > 0) ? win.scale : 1.0;
+		return Math.max(1.0, Math.min(3.0, s));
+	}
+
+	function clampWindowedSize(targetW:Int, targetH:Int, deskW:Int, deskH:Int, dpiScale:Float = 1.0):{width:Int, height:Int} {
 		var w = targetW > 64 ? targetW : 64;
 		var h = targetH > 64 ? targetH : 64;
-		// Reserve minimal vertical headroom if window matches desktop height so titlebar stays visible
-		var usableH = deskH > 200 ? deskH - 40 : deskH;
+		// Scale vertical headroom by DPI so titlebar stays visible at 125%-200% OS scaling.
+		var headroom = Math.round(40 * dpiScale);
+		var usableH = deskH > (headroom + 160) ? (deskH - headroom) : deskH;
 		if (w <= deskW && h <= usableH) {
 			return {width: w, height: h};
 		}
@@ -445,14 +656,19 @@ class WindowManager {
 
 	public function destroy():Void {
 		clearPendingVerify();
-		if (stage != null) {
+		if (stage != null && stage.window != null) {
+			clearExclusiveDisplayMode(stage.window);
+		}
+		if (stage != null && listenersAttached) {
 			stage.removeEventListener(KeyboardEvent.KEY_DOWN, onKeyDown, true);
 			stage.removeEventListener(KeyboardEvent.KEY_DOWN, onKeyDown, false);
 			stage.removeEventListener(KeyboardEvent.KEY_UP, onKeyUp, true);
 			stage.removeEventListener(KeyboardEvent.KEY_UP, onKeyUp, false);
 			stage.removeEventListener(Event.DEACTIVATE, onStageDeactivate);
 			stage.removeEventListener(FullScreenEvent.FULL_SCREEN, onExternalFullScreen);
+			listenersAttached = false;
 		}
+		logFn = null;
 		facade = null;
 		stage = null;
 		settings = null;

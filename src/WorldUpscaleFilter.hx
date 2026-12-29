@@ -47,6 +47,9 @@ class WorldUpscaleFilter extends FragmentFilter {
 	var sharpnessPct:Float = 80.0;
 	var hasColorMatrix:Bool = false;
 	var colorMatrixData:Array<Float> = null;
+	var logFn:Null<String->Void>;
+	var shaderFallbackActive:Bool = false;
+	var shaderFallbackLogged:Bool = false;
 
 	var passEffect:WorldUpscaleEffect;
 	var easuEffect:WorldUpscaleEffect;
@@ -60,8 +63,9 @@ class WorldUpscaleFilter extends FragmentFilter {
 	var poolPixW:Int = 0;
 	var poolPixH:Int = 0;
 
-	public function new() {
+	public function new(?logFn:String->Void) {
 		super();
+		this.logFn = logFn;
 		alwaysDrawToBackBuffer = true;
 		passEffect = new WorldUpscaleEffect(SHADER_PASSTHROUGH);
 		easuEffect = new WorldUpscaleEffect(SHADER_EASU);
@@ -123,6 +127,8 @@ class WorldUpscaleFilter extends FragmentFilter {
 	}
 
 	override function onContextCreated(event:Dynamic) {
+		shaderFallbackActive = false;
+		shaderFallbackLogged = false;
 		disposePoolTextures();
 		if (passEffect != null) passEffect.resetProgramCache();
 		if (easuEffect != null) easuEffect.resetProgramCache();
@@ -188,6 +194,21 @@ class WorldUpscaleFilter extends FragmentFilter {
 		return poolTexA != null;
 	}
 
+	function fallbackPassthrough(painter:Painter, helper:IFilterHelper, fh:FilterHelper, input0:Texture, input1:Texture,
+			input2:Texture, input3:Texture, bounds:Rectangle):Texture {
+		disposePoolTextures();
+		if (!hasColorMatrix) {
+			return super.process(painter, helper, input0, input1, input2, input3);
+		}
+		try {
+			var slot:Texture = helper.getTexture(1.0);
+			renderPass(painter, fh, input0, slot, bounds, SHADER_PASSTHROUGH, TextureSmoothing.BILINEAR, 0.0, true);
+			return slot;
+		} catch (_:Dynamic) {
+			return super.process(painter, helper, input0, input1, input2, input3);
+		}
+	}
+
 	override public function process(painter:Painter, helper:IFilterHelper, input0:Texture = null, input1:Texture = null, input2:Texture = null,
 			input3:Texture = null):Texture {
 		if (input0 == null || passEffect == null || easuEffect == null || rcasEffect == null || casEffect == null || worldVerts == null || worldIndices == null) {
@@ -229,80 +250,88 @@ class WorldUpscaleFilter extends FragmentFilter {
 		var needsDownscale = (inPixW > outPixW + 1.0) || (inPixH > outPixH + 1.0);
 		var sizeMismatch = needsUpscale || needsDownscale;
 
-		if (upscaleMode == MODE_OFF) {
-			disposePoolTextures();
-			var slot:Texture = helper.getTexture(1.0);
-			renderPass(painter, fh, input0, slot, bounds, SHADER_PASSTHROUGH, TextureSmoothing.BILINEAR, 0.0, true);
-			return slot;
+		if (shaderFallbackActive || upscaleMode == MODE_OFF) {
+			return fallbackPassthrough(painter, helper, fh, input0, input1, input2, input3, bounds);
 		}
 
-		if (upscaleMode == MODE_CAS) {
-			if (!wantSharpen) {
-				disposePoolTextures();
-				if (!hasColorMatrix) {
-					return super.process(painter, helper, input0, input1, input2, input3);
+		try {
+			if (upscaleMode == MODE_CAS) {
+				if (!wantSharpen) {
+					disposePoolTextures();
+					if (!hasColorMatrix) {
+						return super.process(painter, helper, input0, input1, input2, input3);
+					}
+					var passthroughSlot:Texture = helper.getTexture(1.0);
+					renderPass(painter, fh, input0, passthroughSlot, bounds, SHADER_PASSTHROUGH, TextureSmoothing.BILINEAR, 0.0, true);
+					return passthroughSlot;
 				}
-				var passthroughSlot:Texture = helper.getTexture(1.0);
-				renderPass(painter, fh, input0, passthroughSlot, bounds, SHADER_PASSTHROUGH, TextureSmoothing.BILINEAR, 0.0, true);
-				return passthroughSlot;
+				var finalCasSlot:Texture = helper.getTexture(1.0);
+				if (sizeMismatch && ensurePoolTexture(outPixW, outPixH)) {
+					renderPass(painter, fh, input0, poolTexA, bounds, SHADER_PASSTHROUGH, TextureSmoothing.BILINEAR, 0.0, false);
+					renderPass(painter, fh, poolTexA, finalCasSlot, bounds, SHADER_CAS, TextureSmoothing.NONE, sharp01, hasColorMatrix);
+				} else {
+					disposePoolTextures();
+					renderPass(painter, fh, input0, finalCasSlot, bounds, SHADER_CAS, TextureSmoothing.NONE, sharp01, hasColorMatrix);
+				}
+				return finalCasSlot;
 			}
-			var finalCasSlot:Texture = helper.getTexture(1.0);
-			if (sizeMismatch && ensurePoolTexture(outPixW, outPixH)) {
-				renderPass(painter, fh, input0, poolTexA, bounds, SHADER_PASSTHROUGH, TextureSmoothing.BILINEAR, 0.0, false);
-				renderPass(painter, fh, poolTexA, finalCasSlot, bounds, SHADER_CAS, TextureSmoothing.NONE, sharp01, hasColorMatrix);
-			} else {
-				disposePoolTextures();
-				renderPass(painter, fh, input0, finalCasSlot, bounds, SHADER_CAS, TextureSmoothing.NONE, sharp01, hasColorMatrix);
-			}
-			return finalCasSlot;
-		}
 
-		// MODE_FSR1: 1x EASU (when upscaling) / bilinear pre-pass (when SSAA downscaling) + at most 1 RCAS pass.
-		if (needsUpscale) {
-			var finalSlot:Texture = helper.getTexture(1.0);
-			if (!wantSharpen || !ensurePoolTexture(outPixW, outPixH)) {
-				disposePoolTextures();
-				renderPass(painter, fh, input0, finalSlot, bounds, SHADER_EASU, TextureSmoothing.NONE, sharp01, hasColorMatrix);
+			// MODE_FSR1: 1x EASU (when upscaling) / bilinear pre-pass (when SSAA downscaling) + at most 1 RCAS pass.
+			if (needsUpscale) {
+				var finalSlot:Texture = helper.getTexture(1.0);
+				if (!wantSharpen || !ensurePoolTexture(outPixW, outPixH)) {
+					disposePoolTextures();
+					renderPass(painter, fh, input0, finalSlot, bounds, SHADER_EASU, TextureSmoothing.NONE, sharp01, hasColorMatrix);
+					return finalSlot;
+				}
+				renderPass(painter, fh, input0, poolTexA, bounds, SHADER_EASU, TextureSmoothing.NONE, sharp01, false);
+				renderPass(painter, fh, poolTexA, finalSlot, bounds, SHADER_RCAS, TextureSmoothing.NONE, sharp01, hasColorMatrix);
 				return finalSlot;
 			}
-			renderPass(painter, fh, input0, poolTexA, bounds, SHADER_EASU, TextureSmoothing.NONE, sharp01, false);
-			renderPass(painter, fh, poolTexA, finalSlot, bounds, SHADER_RCAS, TextureSmoothing.NONE, sharp01, hasColorMatrix);
-			return finalSlot;
-		}
 
-		if (needsDownscale) {
+			if (needsDownscale) {
+				if (!wantSharpen) {
+					disposePoolTextures();
+					if (!hasColorMatrix) {
+						return super.process(painter, helper, input0, input1, input2, input3);
+					}
+					var downSlot:Texture = helper.getTexture(1.0);
+					renderPass(painter, fh, input0, downSlot, bounds, SHADER_PASSTHROUGH, TextureSmoothing.BILINEAR, 0.0, true);
+					return downSlot;
+				}
+				var rcasDownSlot:Texture = helper.getTexture(1.0);
+				if (ensurePoolTexture(outPixW, outPixH)) {
+					renderPass(painter, fh, input0, poolTexA, bounds, SHADER_PASSTHROUGH, TextureSmoothing.BILINEAR, 0.0, false);
+					renderPass(painter, fh, poolTexA, rcasDownSlot, bounds, SHADER_RCAS, TextureSmoothing.NONE, sharp01, hasColorMatrix);
+				} else {
+					renderPass(painter, fh, input0, rcasDownSlot, bounds, SHADER_RCAS, TextureSmoothing.NONE, sharp01, hasColorMatrix);
+				}
+				return rcasDownSlot;
+			}
+
+			disposePoolTextures();
 			if (!wantSharpen) {
-				disposePoolTextures();
 				if (!hasColorMatrix) {
 					return super.process(painter, helper, input0, input1, input2, input3);
 				}
-				var downSlot:Texture = helper.getTexture(1.0);
-				renderPass(painter, fh, input0, downSlot, bounds, SHADER_PASSTHROUGH, TextureSmoothing.BILINEAR, 0.0, true);
-				return downSlot;
+				var passSlot:Texture = helper.getTexture(1.0);
+				renderPass(painter, fh, input0, passSlot, bounds, SHADER_PASSTHROUGH, TextureSmoothing.BILINEAR, 0.0, true);
+				return passSlot;
 			}
-			var rcasDownSlot:Texture = helper.getTexture(1.0);
-			if (ensurePoolTexture(outPixW, outPixH)) {
-				renderPass(painter, fh, input0, poolTexA, bounds, SHADER_PASSTHROUGH, TextureSmoothing.BILINEAR, 0.0, false);
-				renderPass(painter, fh, poolTexA, rcasDownSlot, bounds, SHADER_RCAS, TextureSmoothing.NONE, sharp01, hasColorMatrix);
-			} else {
-				renderPass(painter, fh, input0, rcasDownSlot, bounds, SHADER_RCAS, TextureSmoothing.NONE, sharp01, hasColorMatrix);
-			}
-			return rcasDownSlot;
-		}
 
-		disposePoolTextures();
-		if (!wantSharpen) {
-			if (!hasColorMatrix) {
-				return super.process(painter, helper, input0, input1, input2, input3);
+			var rcasSlot:Texture = helper.getTexture(1.0);
+			renderPass(painter, fh, input0, rcasSlot, bounds, SHADER_RCAS, TextureSmoothing.NONE, sharp01, hasColorMatrix);
+			return rcasSlot;
+		} catch (e:Dynamic) {
+			shaderFallbackActive = true;
+			if (!shaderFallbackLogged && logFn != null) {
+				shaderFallbackLogged = true;
+				var drv = (painter != null && painter.context != null && painter.context.driverInfo != null && painter.context.driverInfo.length > 0)
+					? (" [" + painter.context.driverInfo + "]") : "";
+				logFn("Upscaler shader failed" + drv + ", falling back to passthrough: " + Std.string(e));
 			}
-			var passSlot:Texture = helper.getTexture(1.0);
-			renderPass(painter, fh, input0, passSlot, bounds, SHADER_PASSTHROUGH, TextureSmoothing.BILINEAR, 0.0, true);
-			return passSlot;
+			return fallbackPassthrough(painter, helper, fh, input0, input1, input2, input3, bounds);
 		}
-
-		var rcasSlot:Texture = helper.getTexture(1.0);
-		renderPass(painter, fh, input0, rcasSlot, bounds, SHADER_RCAS, TextureSmoothing.NONE, sharp01, hasColorMatrix);
-		return rcasSlot;
 	}
 
 	function renderPass(painter:Painter, fh:FilterHelper, srcTex:Texture, dstTex:Texture, finalBounds:Rectangle,

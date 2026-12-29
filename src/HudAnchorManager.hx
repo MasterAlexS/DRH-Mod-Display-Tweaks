@@ -71,9 +71,12 @@ class HudAnchorManager {
 	static inline final DESIGN_W:Float = 1920.0;
 	static inline final DESIGN_H:Float = 1080.0;
 
-	var lastAppliedFullOffX:Float = 0.0;
-	var lastAppliedAnchorOffX:Float = 0.0;
-	var lastAppliedOffY:Float = 0.0;
+	var lastAppliedFullLeftX:Float = 0.0;
+	var lastAppliedFullRightX:Float = 0.0;
+	var lastAppliedLeftX:Float = 0.0;
+	var lastAppliedRightX:Float = 0.0;
+	var lastAppliedTopY:Float = 0.0;
+	var lastAppliedBottomY:Float = 0.0;
 	var lastAppliedScale:Float = 1.0;
 	var tmpRect:Rectangle = new Rectangle();
 
@@ -177,11 +180,22 @@ class HudAnchorManager {
 	public function new() {}
 
 	public inline function isAnchored():Bool {
-		return lastAppliedOffY > 0.01
-			|| lastAppliedFullOffX > 0.01
-			|| lastAppliedAnchorOffX > 0.01
+		return Math.abs(lastAppliedFullLeftX) > 0.01
+			|| Math.abs(lastAppliedFullRightX) > 0.01
+			|| Math.abs(lastAppliedLeftX) > 0.01
+			|| Math.abs(lastAppliedRightX) > 0.01
+			|| Math.abs(lastAppliedTopY) > 0.01
+			|| Math.abs(lastAppliedBottomY) > 0.01
 			|| Math.abs(lastAppliedScale - 1.0) > 0.001
 			|| overlaysAnchored;
+	}
+
+	static inline function shiftXFor(dirX:Int, shiftLeftX:Float, shiftRightX:Float):Float {
+		return dirX < 0 ? shiftLeftX : (dirX > 0 ? shiftRightX : 0.0);
+	}
+
+	static inline function shiftYFor(dirY:Int, shiftTopY:Float, shiftBottomY:Float):Float {
+		return dirY < 0 ? shiftTopY : (dirY > 0 ? shiftBottomY : 0.0);
 	}
 
 	static inline function classifyCenterX(centerX:Float):Int {
@@ -243,11 +257,22 @@ class HudAnchorManager {
 	}
 
 	public function sync(facade:Null<DBFacade>, inRun:Int, expandActive:Bool, worldOffX:Float, worldOffY:Float,
-			starW:Int, hudScale:Float, spreadRatio:Float):Void {
+			starW:Int, hudScale:Float, spreadRatio:Float,
+			safeLeft:Float = 0.0, safeTop:Float = 0.0, safeRight:Float = 0.0, safeBottom:Float = 0.0):Void {
 		var offY = (inRun == 1 && expandActive && worldOffY > 0.5) ? worldOffY : 0.0;
 		var fullOffX = (inRun == 1 && expandActive && worldOffX > 0.5) ? worldOffX : 0.0;
 		var clampedSpread = Math.max(0.0, Math.min(1.0, spreadRatio));
 		var anchorOffX = fullOffX * clampedSpread;
+		var sL = inRun == 1 ? Math.max(0.0, safeLeft) : 0.0;
+		var sT = inRun == 1 ? Math.max(0.0, safeTop) : 0.0;
+		var sR = inRun == 1 ? Math.max(0.0, safeRight) : 0.0;
+		var sB = inRun == 1 ? Math.max(0.0, safeBottom) : 0.0;
+		var fullLeftX = -fullOffX + sL;
+		var fullRightX = fullOffX - sR;
+		var shiftLeftX = Math.max(-anchorOffX, fullLeftX);
+		var shiftRightX = Math.min(anchorOffX, fullRightX);
+		var shiftTopY = -offY + sT;
+		var shiftBottomY = offY - sB;
 		var scale = inRun == 1 ? Math.max(0.75, Math.min(1.25, hudScale)) : 1.0;
 
 		if (facade == null) {
@@ -257,12 +282,15 @@ class HudAnchorManager {
 			return;
 		}
 		trackedFacade = facade;
-		if (offY <= 0.0 && fullOffX <= 0.0 && Math.abs(scale - 1.0) <= 0.001 && !isAnchored()) {
+		var hasShift = Math.abs(fullLeftX) > 0.0 || Math.abs(fullRightX) > 0.0
+			|| Math.abs(shiftLeftX) > 0.0 || Math.abs(shiftRightX) > 0.0
+			|| Math.abs(shiftTopY) > 0.0 || Math.abs(shiftBottomY) > 0.0;
+		if (!hasShift && Math.abs(scale - 1.0) <= 0.001 && !isAnchored()) {
 			return;
 		}
 
-		if (offY > 0.0 || fullOffX > 0.0) {
-			syncDungeonOverlays(facade, fullOffX, anchorOffX, offY);
+		if (hasShift) {
+			syncDungeonOverlays(facade, fullLeftX, fullRightX, shiftLeftX, shiftRightX, shiftTopY, shiftBottomY);
 		} else if (overlaysAnchored) {
 			resetDungeonOverlays(facade);
 		}
@@ -274,9 +302,12 @@ class HudAnchorManager {
 			if (trackedFlashHud != null) {
 				resetFlashState();
 			}
-			lastAppliedFullOffX = fullOffX;
-			lastAppliedAnchorOffX = anchorOffX;
-			lastAppliedOffY = offY;
+			lastAppliedFullLeftX = fullLeftX;
+			lastAppliedFullRightX = fullRightX;
+			lastAppliedLeftX = shiftLeftX;
+			lastAppliedRightX = shiftRightX;
+			lastAppliedTopY = shiftTopY;
+			lastAppliedBottomY = shiftBottomY;
 			lastAppliedScale = (inRun == 1) ? scale : 1.0;
 			return;
 		}
@@ -286,10 +317,13 @@ class HudAnchorManager {
 			if (trackedFlashHud != null) {
 				resetFlashState();
 			}
-			syncStarlingHud(sHud, fullOffX, anchorOffX, offY, starW, scale);
-			lastAppliedFullOffX = fullOffX;
-			lastAppliedAnchorOffX = anchorOffX;
-			lastAppliedOffY = offY;
+			syncStarlingHud(sHud, fullLeftX, fullRightX, shiftLeftX, shiftRightX, shiftTopY, shiftBottomY, starW, scale);
+			lastAppliedFullLeftX = fullLeftX;
+			lastAppliedFullRightX = fullRightX;
+			lastAppliedLeftX = shiftLeftX;
+			lastAppliedRightX = shiftRightX;
+			lastAppliedTopY = shiftTopY;
+			lastAppliedBottomY = shiftBottomY;
 			lastAppliedScale = scale;
 			return;
 		}
@@ -299,10 +333,13 @@ class HudAnchorManager {
 			if (trackedStarlingHud != null) {
 				resetStarlingState();
 			}
-			syncFlashHud(uHud, fullOffX, anchorOffX, offY, starW, scale);
-			lastAppliedFullOffX = fullOffX;
-			lastAppliedAnchorOffX = anchorOffX;
-			lastAppliedOffY = offY;
+			syncFlashHud(uHud, fullLeftX, fullRightX, shiftLeftX, shiftRightX, shiftTopY, shiftBottomY, starW, scale);
+			lastAppliedFullLeftX = fullLeftX;
+			lastAppliedFullRightX = fullRightX;
+			lastAppliedLeftX = shiftLeftX;
+			lastAppliedRightX = shiftRightX;
+			lastAppliedTopY = shiftTopY;
+			lastAppliedBottomY = shiftBottomY;
 			lastAppliedScale = scale;
 		}
 	}
@@ -310,18 +347,23 @@ class HudAnchorManager {
 	public function restore():Void {
 		resetDungeonOverlays(trackedFacade);
 		if (trackedStarlingHud != null) {
-			syncStarlingHud(trackedStarlingHud, 0.0, 0.0, 0.0, Std.int(DESIGN_W), 1.0);
+			syncStarlingHud(trackedStarlingHud, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, Std.int(DESIGN_W), 1.0);
 		}
 		if (trackedFlashHud != null) {
-			syncFlashHud(trackedFlashHud, 0.0, 0.0, 0.0, Std.int(DESIGN_W), 1.0);
+			syncFlashHud(trackedFlashHud, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, Std.int(DESIGN_W), 1.0);
 		}
-		lastAppliedFullOffX = 0.0;
-		lastAppliedAnchorOffX = 0.0;
-		lastAppliedOffY = 0.0;
+		lastAppliedFullLeftX = 0.0;
+		lastAppliedFullRightX = 0.0;
+		lastAppliedLeftX = 0.0;
+		lastAppliedRightX = 0.0;
+		lastAppliedTopY = 0.0;
+		lastAppliedBottomY = 0.0;
 		lastAppliedScale = 1.0;
 	}
 
-	function syncStarlingHud(sHud:StarlingHud, fullOffX:Float, anchorOffX:Float, offY:Float, starW:Int, scale:Float):Void {
+	function syncStarlingHud(sHud:StarlingHud, fullLeftX:Float, fullRightX:Float,
+			shiftLeftX:Float, shiftRightX:Float, shiftTopY:Float, shiftBottomY:Float,
+			starW:Int, scale:Float):Void {
 		var view = @:privateAccess sHud.mView;
 		var viewRoot = view != null ? Std.downcast(view.root, StarlingContainer) : null;
 		var hudType:Int = @:privateAccess sHud.mHudType;
@@ -357,10 +399,10 @@ class HudAnchorManager {
 			}
 			var boundsRect = @:privateAccess offScreen.mBounds;
 			if (boundsRect != null) {
-				var bx = 50.0 - fullOffX;
-				var by = 100.0 - offY;
-				var bw = (DESIGN_W - 110.0) + fullOffX * 2.0;
-				var bh = (DESIGN_H - 225.0) + offY * 2.0;
+				var bx = 50.0 + fullLeftX;
+				var by = 100.0 + shiftTopY;
+				var bw = (DESIGN_W - 110.0) + (fullRightX - fullLeftX);
+				var bh = (DESIGN_H - 225.0) + (shiftBottomY - shiftTopY);
 				if (Math.abs(boundsRect.x - bx) > 0.1 || Math.abs(boundsRect.y - by) > 0.1
 					|| Math.abs(boundsRect.width - bw) > 0.1 || Math.abs(boundsRect.height - bh) > 0.1) {
 					boundsRect.setTo(bx, by, bw, bh);
@@ -447,8 +489,8 @@ class HudAnchorManager {
 					}
 					if (entry.dirY != 0) {
 						var s = entry.useDockScale ? dockScale : scale;
-						var targetX = entry.pivotX + entry.dirX * anchorOffX + (entry.baseX - entry.pivotX) * s;
-						var targetY = entry.pivotY + entry.dirY * offY + (entry.baseY - entry.pivotY) * s;
+						var targetX = entry.pivotX + shiftXFor(entry.dirX, shiftLeftX, shiftRightX) + (entry.baseX - entry.pivotX) * s;
+						var targetY = entry.pivotY + shiftYFor(entry.dirY, shiftTopY, shiftBottomY) + (entry.baseY - entry.pivotY) * s;
 						if (Math.abs(ch.x - targetX) > 0.01) {
 							ch.x = targetX;
 							dirty = true;
@@ -488,8 +530,8 @@ class HudAnchorManager {
 				baseStacksScaleX = stacks.root.scaleX;
 				baseStacksScaleY = stacks.root.scaleY;
 			}
-			var targetStacksX = -anchorOffX + baseStacksX * scale;
-			var targetStacksY = -offY + baseStacksY * scale;
+			var targetStacksX = shiftLeftX + baseStacksX * scale;
+			var targetStacksY = shiftTopY + baseStacksY * scale;
 			var targetStacksSX = baseStacksScaleX * scale;
 			var targetStacksSY = baseStacksScaleY * scale;
 			if (Math.abs(stacks.root.x - targetStacksX) > 0.01) {
@@ -517,8 +559,8 @@ class HudAnchorManager {
 				baseOptionsScaleX = opts.root.scaleX;
 				baseOptionsScaleY = opts.root.scaleY;
 			}
-			var targetOptsX = DESIGN_W + anchorOffX + (baseOptionsX - DESIGN_W) * scale;
-			var targetOptsY = -offY + baseOptionsY * scale;
+			var targetOptsX = DESIGN_W + shiftRightX + (baseOptionsX - DESIGN_W) * scale;
+			var targetOptsY = shiftTopY + baseOptionsY * scale;
 			var targetOptsSX = baseOptionsScaleX * scale;
 			var targetOptsSY = baseOptionsScaleY * scale;
 			if (Math.abs(opts.root.x - targetOptsX) > 0.01) {
@@ -548,8 +590,8 @@ class HudAnchorManager {
 			for (bv in buffs) {
 				if (bv != null && bv.root != null) {
 					var baseBuffX = buffXOffset + 63.0 * buffIdx;
-					var targetBX = buffPivotX + buffDirX * anchorOffX + (baseBuffX - buffPivotX) * buffScale;
-					var targetBY = DESIGN_H + offY + (baseBuffY - DESIGN_H) * buffScale;
+					var targetBX = buffPivotX + shiftXFor(buffDirX, shiftLeftX, shiftRightX) + (baseBuffX - buffPivotX) * buffScale;
+					var targetBY = DESIGN_H + shiftBottomY + (baseBuffY - DESIGN_H) * buffScale;
 					if (Math.abs(bv.root.x - targetBX) > 0.01 || Math.abs(bv.root.y - targetBY) > 0.01) {
 						bv.root.x = targetBX;
 						bv.root.y = targetBY;
@@ -602,7 +644,7 @@ class HudAnchorManager {
 			}
 			if (bar != null) {
 				var targetBarX = MID_X + (baseChatBarX - MID_X) * chatScale;
-				var targetBarY = DESIGN_H + offY + (baseChatBarY - DESIGN_H) * chatScale;
+				var targetBarY = DESIGN_H + shiftBottomY + (baseChatBarY - DESIGN_H) * chatScale;
 				var targetBarSX = baseChatBarScaleX * chatScale;
 				var targetBarSY = baseChatBarScaleY * chatScale;
 				if (Math.abs(bar.x - targetBarX) > 0.01 || Math.abs(bar.y - targetBarY) > 0.01) {
@@ -618,7 +660,7 @@ class HudAnchorManager {
 			}
 			if (lbl != null) {
 				var targetLblX = MID_X + (baseChatLabelX - MID_X) * chatScale;
-				var targetLblY = DESIGN_H + offY + (baseChatLabelY - DESIGN_H) * chatScale;
+				var targetLblY = DESIGN_H + shiftBottomY + (baseChatLabelY - DESIGN_H) * chatScale;
 				var targetLblSX = baseChatLabelScaleX * chatScale;
 				var targetLblSY = baseChatLabelScaleY * chatScale;
 				if (Math.abs(lbl.x - targetLblX) > 0.01 || Math.abs(lbl.y - targetLblY) > 0.01) {
@@ -633,7 +675,7 @@ class HudAnchorManager {
 				}
 			}
 			appliedChatScale = chatScale;
-			appliedChatOffY = offY;
+			appliedChatOffY = shiftBottomY;
 		}
 
 		var chatHolder = @:privateAccess sHud.mChatHolder;
@@ -646,7 +688,7 @@ class HudAnchorManager {
 				baseChatHolderScaleY = chatHolder.scaleY;
 			}
 			var targetHolderX = MID_X + (baseChatHolderX - MID_X) * chatScale;
-			var targetHolderY = DESIGN_H + offY + (baseChatHolderY - DESIGN_H) * chatScale;
+			var targetHolderY = DESIGN_H + shiftBottomY + (baseChatHolderY - DESIGN_H) * chatScale;
 			var targetHolderSX = baseChatHolderScaleX * chatScale;
 			var targetHolderSY = baseChatHolderScaleY * chatScale;
 			if (Math.abs(chatHolder.x - targetHolderX) > 0.01) {
@@ -680,8 +722,8 @@ class HudAnchorManager {
 				if (pt != null && i < destAnchors.length) {
 					var da = destAnchors[i];
 					var s = da.useDockScale ? dockScale : scale;
-					pt.x = da.pivotX + da.dirX * anchorOffX + (da.baseX - da.pivotX) * s;
-					pt.y = da.pivotY + da.dirY * offY + (da.baseY - da.pivotY) * s;
+					pt.x = da.pivotX + shiftXFor(da.dirX, shiftLeftX, shiftRightX) + (da.baseX - da.pivotX) * s;
+					pt.y = da.pivotY + shiftYFor(da.dirY, shiftTopY, shiftBottomY) + (da.baseY - da.pivotY) * s;
 				}
 			}
 		}
@@ -691,7 +733,9 @@ class HudAnchorManager {
 		}
 	}
 
-	function syncFlashHud(uHud:UIHud, fullOffX:Float, anchorOffX:Float, offY:Float, starW:Int, scale:Float):Void {
+	function syncFlashHud(uHud:UIHud, fullLeftX:Float, fullRightX:Float,
+			shiftLeftX:Float, shiftRightX:Float, shiftTopY:Float, shiftBottomY:Float,
+			starW:Int, scale:Float):Void {
 		var uRoot = @:privateAccess uHud.mUIRoot;
 		var hudType:Int = @:privateAccess uHud.mHudType;
 		if (trackedFlashHud != uHud) {
@@ -792,8 +836,8 @@ class HudAnchorManager {
 					}
 					if (entry.dirY != 0) {
 						var s = entry.useDockScale ? dockScale : scale;
-						var targetX = entry.pivotX + entry.dirX * anchorOffX + (entry.baseX - entry.pivotX) * s;
-						var targetY = entry.pivotY + entry.dirY * offY + (entry.baseY - entry.pivotY) * s;
+						var targetX = entry.pivotX + shiftXFor(entry.dirX, shiftLeftX, shiftRightX) + (entry.baseX - entry.pivotX) * s;
+						var targetY = entry.pivotY + shiftYFor(entry.dirY, shiftTopY, shiftBottomY) + (entry.baseY - entry.pivotY) * s;
 						if (Math.abs(ch.x - targetX) > 0.01) {
 							ch.x = targetX;
 						}
@@ -829,8 +873,8 @@ class HudAnchorManager {
 				baseFlashOptionsScaleX = optsClip.scaleX;
 				baseFlashOptionsScaleY = optsClip.scaleY;
 			}
-			var targetOptsX = DESIGN_W + anchorOffX + (baseFlashOptionsX - DESIGN_W) * scale;
-			var targetOptsY = -offY + baseFlashOptionsY * scale;
+			var targetOptsX = DESIGN_W + shiftRightX + (baseFlashOptionsX - DESIGN_W) * scale;
+			var targetOptsY = shiftTopY + baseFlashOptionsY * scale;
 			var targetOptsSX = baseFlashOptionsScaleX * scale;
 			var targetOptsSY = baseFlashOptionsScaleY * scale;
 			if (Math.abs(optsClip.x - targetOptsX) > 0.01) {
@@ -855,8 +899,8 @@ class HudAnchorManager {
 				baseFlashStacksScaleX = stacksRoot.scaleX;
 				baseFlashStacksScaleY = stacksRoot.scaleY;
 			}
-			var targetStacksX = -anchorOffX + baseFlashStacksX * scale;
-			var targetStacksY = -offY + baseFlashStacksY * scale;
+			var targetStacksX = shiftLeftX + baseFlashStacksX * scale;
+			var targetStacksY = shiftTopY + baseFlashStacksY * scale;
 			var targetStacksSX = baseFlashStacksScaleX * scale;
 			var targetStacksSY = baseFlashStacksScaleY * scale;
 			if (Math.abs(stacksRoot.x - targetStacksX) > 0.01) {
@@ -882,8 +926,8 @@ class HudAnchorManager {
 			for (btn in buffBtns) {
 				if (btn != null && btn.root != null) {
 					var baseBuffX = buffXOffset + 63.0 * buffIdx;
-					var targetBX = buffPivotX + buffDirX * anchorOffX + (baseBuffX - buffPivotX) * buffScale;
-					var targetBY = DESIGN_H + offY + (baseBuffY - DESIGN_H) * buffScale;
+					var targetBX = buffPivotX + shiftXFor(buffDirX, shiftLeftX, shiftRightX) + (baseBuffX - buffPivotX) * buffScale;
+					var targetBY = DESIGN_H + shiftBottomY + (baseBuffY - DESIGN_H) * buffScale;
 					if (Math.abs(btn.root.x - targetBX) > 0.01 || Math.abs(btn.root.y - targetBY) > 0.01) {
 						btn.root.x = targetBX;
 						btn.root.y = targetBY;
@@ -922,20 +966,20 @@ class HudAnchorManager {
 		}
 		if (flashDestCaptured && flashBaseDests.length == 6 && flashDestMeta.length == 6) {
 			@:privateAccess uHud.mTeamLootDestination = flashBaseDests[0];
-			@:privateAccess uHud.mProfileDestination = transformedDest(flashBaseDests[1], flashDestMeta[1], anchorOffX, offY, scale, dockScale);
-			@:privateAccess uHud.mCoinsDestination = transformedDest(flashBaseDests[2], flashDestMeta[2], anchorOffX, offY, scale, dockScale);
-			@:privateAccess uHud.mCashDestination = transformedDest(flashBaseDests[3], flashDestMeta[3], anchorOffX, offY, scale, dockScale);
-			@:privateAccess uHud.mExpDestination = transformedDest(flashBaseDests[4], flashDestMeta[4], anchorOffX, offY, scale, dockScale);
-			@:privateAccess uHud.mCrowdDestination = transformedDest(flashBaseDests[5], flashDestMeta[5], anchorOffX, offY, scale, dockScale);
+			@:privateAccess uHud.mProfileDestination = transformedDest(flashBaseDests[1], flashDestMeta[1], shiftLeftX, shiftRightX, shiftTopY, shiftBottomY, scale, dockScale);
+			@:privateAccess uHud.mCoinsDestination = transformedDest(flashBaseDests[2], flashDestMeta[2], shiftLeftX, shiftRightX, shiftTopY, shiftBottomY, scale, dockScale);
+			@:privateAccess uHud.mCashDestination = transformedDest(flashBaseDests[3], flashDestMeta[3], shiftLeftX, shiftRightX, shiftTopY, shiftBottomY, scale, dockScale);
+			@:privateAccess uHud.mExpDestination = transformedDest(flashBaseDests[4], flashDestMeta[4], shiftLeftX, shiftRightX, shiftTopY, shiftBottomY, scale, dockScale);
+			@:privateAccess uHud.mCrowdDestination = transformedDest(flashBaseDests[5], flashDestMeta[5], shiftLeftX, shiftRightX, shiftTopY, shiftBottomY, scale, dockScale);
 		}
 		var offMgr:Dynamic = Reflect.field(uHud, "mOffScreenPlayerManager");
 		if (offMgr != null) {
 			var rect:openfl.geom.Rectangle = Std.downcast(Reflect.field(offMgr, "mEffectRect"), openfl.geom.Rectangle);
 			if (rect != null) {
-				var rx = 50.0 - fullOffX;
-				var ry = 100.0 - offY;
-				var rw = 1810.0 + fullOffX * 2.0;
-				var rh = 855.0 + offY * 2.0;
+				var rx = 50.0 + fullLeftX;
+				var ry = 100.0 + shiftTopY;
+				var rw = 1810.0 + (fullRightX - fullLeftX);
+				var rh = 855.0 + (shiftBottomY - shiftTopY);
 				if (rect.x != rx || rect.y != ry || rect.width != rw || rect.height != rh) {
 					rect.setTo(rx, ry, rw, rh);
 				}
@@ -951,15 +995,16 @@ class HudAnchorManager {
 		return Std.downcast(Reflect.field(c, name), FlashDisplayObject);
 	}
 
-	function syncDungeonOverlays(facade:DBFacade, fullOffX:Float, anchorOffX:Float, offY:Float):Void {
+	function syncDungeonOverlays(facade:DBFacade, fullLeftX:Float, fullRightX:Float,
+			shiftLeftX:Float, shiftRightX:Float, shiftTopY:Float, shiftBottomY:Float):Void {
 		// 1. Root text fields directly on facade.scalingRoot (added via Facade.addRootDisplayObject).
 		var scalingRoot:Null<FlashContainer> = facade.scalingRoot;
 		if (scalingRoot != null) {
 			var foundSession = scalingRoot.getChildByName("SessionIdTextField");
 			if (foundSession != null) {
 				trackedSessionId = foundSession;
-				var sx = -fullOffX;
-				var sy = -2.0 - offY;
+				var sx = fullLeftX;
+				var sy = -2.0 + shiftTopY;
 				if (Math.abs(foundSession.x - sx) > 0.1) foundSession.x = sx;
 				if (Math.abs(foundSession.y - sy) > 0.1) foundSession.y = sy;
 			} else if (trackedSessionId != null && trackedSessionId.stage == null) {
@@ -969,8 +1014,8 @@ class HudAnchorManager {
 			var foundFps = scalingRoot.getChildByName("FpsDebugTextField");
 			if (foundFps != null) {
 				trackedFpsField = foundFps;
-				var fx = -fullOffX;
-				var fy = 20.0 - offY;
+				var fx = fullLeftX;
+				var fy = 20.0 + shiftTopY;
 				if (Math.abs(foundFps.x - fx) > 0.1) foundFps.x = fx;
 				if (Math.abs(foundFps.y - fy) > 0.1) foundFps.y = fy;
 			} else if (trackedFpsField != null && trackedFpsField.stage == null) {
@@ -980,7 +1025,7 @@ class HudAnchorManager {
 			var foundReconnect = scalingRoot.getChildByName("ReconnectingIndicator");
 			if (foundReconnect != null) {
 				trackedReconnectField = foundReconnect;
-				var ry = 40.0 - offY;
+				var ry = 40.0 + shiftTopY;
 				if (Math.abs(foundReconnect.y - ry) > 0.1) foundReconnect.y = ry;
 			} else if (trackedReconnectField != null && trackedReconnectField.stage == null) {
 				trackedReconnectField = null;
@@ -1017,8 +1062,8 @@ class HudAnchorManager {
 				trackedReviveKing = null;
 				hasBaseKing = false;
 			}
-			var rpx = baseReviveX + anchorOffX;
-			var rpy = baseReviveY + offY;
+			var rpx = baseReviveX + shiftRightX;
+			var rpy = baseReviveY + shiftBottomY;
 			if (Math.abs(foundRevive.x - rpx) > 0.1) foundRevive.x = rpx;
 			if (Math.abs(foundRevive.y - rpy) > 0.1) foundRevive.y = rpy;
 
@@ -1032,8 +1077,8 @@ class HudAnchorManager {
 					hasBaseKing = true;
 				}
 				var kb = king.getBounds(foundRevive.parent);
-				var dxWorld = (-fullOffX) - kb.left;
-				var dyWorld = (DESIGN_H + offY) - kb.bottom;
+				var dxWorld = fullLeftX - kb.left;
+				var dyWorld = (DESIGN_H + shiftBottomY) - kb.bottom;
 				if (Math.abs(dxWorld) > 0.5) {
 					king.x += dxWorld / foundRevive.scaleX;
 				}
@@ -1055,23 +1100,23 @@ class HudAnchorManager {
 				hitTabBaseY = foundHitTab.y;
 				if (isSlideIn && facade.mTween != null) {
 					facade.mTween.killTweensOf(cast foundHitTab);
-					foundHitTab.x = foundHitTab.x - anchorOffX;
-					foundHitTab.y = hitTabBaseY - offY;
-					facade.mTween.tweenMaxTo(cast foundHitTab, 0.5, cast { x: hitTabBaseX - anchorOffX, y: hitTabBaseY - offY });
+					foundHitTab.x = foundHitTab.x + shiftLeftX;
+					foundHitTab.y = hitTabBaseY + shiftTopY;
+					facade.mTween.tweenMaxTo(cast foundHitTab, 0.5, cast { x: hitTabBaseX + shiftLeftX, y: hitTabBaseY + shiftTopY });
 				} else {
-					foundHitTab.x = hitTabBaseX - anchorOffX;
-					foundHitTab.y = hitTabBaseY - offY;
+					foundHitTab.x = hitTabBaseX + shiftLeftX;
+					foundHitTab.y = hitTabBaseY + shiftTopY;
 				}
-				lastHitTabOffX = anchorOffX;
-				lastHitTabOffY = offY;
-			} else if (Math.abs(anchorOffX - lastHitTabOffX) > 0.1 || Math.abs(offY - lastHitTabOffY) > 0.1) {
+				lastHitTabOffX = shiftLeftX;
+				lastHitTabOffY = shiftTopY;
+			} else if (Math.abs(shiftLeftX - lastHitTabOffX) > 0.1 || Math.abs(shiftTopY - lastHitTabOffY) > 0.1) {
 				if (facade.mTween != null) {
 					facade.mTween.killTweensOf(cast foundHitTab);
 				}
-				foundHitTab.x = hitTabBaseX - anchorOffX;
-				foundHitTab.y = hitTabBaseY - offY;
-				lastHitTabOffX = anchorOffX;
-				lastHitTabOffY = offY;
+				foundHitTab.x = hitTabBaseX + shiftLeftX;
+				foundHitTab.y = hitTabBaseY + shiftTopY;
+				lastHitTabOffX = shiftLeftX;
+				lastHitTabOffY = shiftTopY;
 			}
 		} else if (trackedHitTab != null) {
 			trackedHitTab = null;
@@ -1094,7 +1139,7 @@ class HudAnchorManager {
 				var c = Std.downcast(obj, FlashContainer);
 				if (c != null && findClipChild(c, "label") != null && findClipChild(c, "icon") != null
 					&& findClipChild(c, "prompt_heading") == null && findClipChild(c, "tab") == null) {
-					applyNewsFeedToast(facade, c, fullOffX, offY);
+					applyNewsFeedToast(facade, c, fullRightX, shiftTopY);
 				}
 			}
 		}
@@ -1113,34 +1158,34 @@ class HudAnchorManager {
 		overlaysAnchored = true;
 	}
 
-	function applyNewsFeedToast(facade:DBFacade, c:FlashContainer, fullOffX:Float, offY:Float):Void {
+	function applyNewsFeedToast(facade:DBFacade, c:FlashContainer, shiftRightX:Float, shiftTopY:Float):Void {
 		var anchor = newsFeedMap.get(c);
 		if (anchor == null) {
 			if (c.x >= 1919.0 && facade.mTween != null) {
 				var destX = c.x - c.width * 0.5 + 13.0;
 				facade.mTween.killTweensOf(cast c);
-				c.x = c.x + fullOffX;
-				c.y = c.y - offY;
-				facade.mTween.tweenMaxTo(cast c, 0.25, cast { x: destX + fullOffX });
+				c.x = c.x + shiftRightX;
+				c.y = c.y + shiftTopY;
+				facade.mTween.tweenMaxTo(cast c, 0.25, cast { x: destX + shiftRightX });
 			} else {
-				c.x += fullOffX;
-				c.y -= offY;
+				c.x += shiftRightX;
+				c.y += shiftTopY;
 			}
 			anchor = {
 				node: c,
-				appliedOffX: fullOffX,
-				appliedOffY: offY,
+				appliedOffX: shiftRightX,
+				appliedOffY: shiftTopY,
 				stamp: overlayScanGen
 			};
 			newsFeedMap.set(c, anchor);
 			newsFeedList.push(anchor);
 		} else {
 			anchor.stamp = overlayScanGen;
-			if (Math.abs(fullOffX - anchor.appliedOffX) > 0.1 || Math.abs(offY - anchor.appliedOffY) > 0.1) {
-				c.x += (fullOffX - anchor.appliedOffX);
-				c.y -= (offY - anchor.appliedOffY);
-				anchor.appliedOffX = fullOffX;
-				anchor.appliedOffY = offY;
+			if (Math.abs(shiftRightX - anchor.appliedOffX) > 0.1 || Math.abs(shiftTopY - anchor.appliedOffY) > 0.1) {
+				c.x += (shiftRightX - anchor.appliedOffX);
+				c.y += (shiftTopY - anchor.appliedOffY);
+				anchor.appliedOffX = shiftRightX;
+				anchor.appliedOffY = shiftTopY;
 			}
 		}
 	}
@@ -1194,7 +1239,7 @@ class HudAnchorManager {
 		for (a in newsFeedList) {
 			if (a.node != null && a.node.stage != null) {
 				a.node.x -= a.appliedOffX;
-				a.node.y += a.appliedOffY;
+				a.node.y -= a.appliedOffY;
 			}
 		}
 		newsFeedMap.clear();
@@ -1203,13 +1248,14 @@ class HudAnchorManager {
 	}
 
 	static inline function transformedDest(base:Null<Vector3D>, meta:Null<DestAnchor>,
-			anchorOffX:Float, offY:Float, scale:Float, dockScale:Float):Null<Vector3D> {
+			shiftLeftX:Float, shiftRightX:Float, shiftTopY:Float, shiftBottomY:Float,
+			scale:Float, dockScale:Float):Null<Vector3D> {
 		if (base == null || meta == null) {
 			return null;
 		}
 		var s = meta.useDockScale ? dockScale : scale;
-		var tx = meta.pivotX + meta.dirX * anchorOffX + (meta.baseX - meta.pivotX) * s;
-		var ty = meta.pivotY + meta.dirY * offY + (meta.baseY - meta.pivotY) * s;
+		var tx = meta.pivotX + shiftXFor(meta.dirX, shiftLeftX, shiftRightX) + (meta.baseX - meta.pivotX) * s;
+		var ty = meta.pivotY + shiftYFor(meta.dirY, shiftTopY, shiftBottomY) + (meta.baseY - meta.pivotY) * s;
 		return new Vector3D(tx, ty, base.z);
 	}
 
@@ -1407,9 +1453,12 @@ class HudAnchorManager {
 		resetStarlingState();
 		resetFlashState();
 		trackedFacade = null;
-		lastAppliedFullOffX = 0.0;
-		lastAppliedAnchorOffX = 0.0;
-		lastAppliedOffY = 0.0;
+		lastAppliedFullLeftX = 0.0;
+		lastAppliedFullRightX = 0.0;
+		lastAppliedLeftX = 0.0;
+		lastAppliedRightX = 0.0;
+		lastAppliedTopY = 0.0;
+		lastAppliedBottomY = 0.0;
 		lastAppliedScale = 1.0;
 	}
 }

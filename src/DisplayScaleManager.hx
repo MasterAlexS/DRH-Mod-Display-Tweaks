@@ -1,6 +1,8 @@
 package mods.display_tweaks;
 
+import brain.camera.Camera;
 import brain.clock.GameClock;
+import brain.render.tweens.TweenHandle;
 import brain.workLoop.Task;
 import distributedObjects.DistributedDungeonFloor;
 import dungeon.DungeonFloorFactory;
@@ -9,6 +11,8 @@ import dungeon.TileFactory;
 import dungeon.TileGrid;
 import facade.DBFacade;
 import generatedCode.DungeonTileUsage;
+import lime.app.Application;
+import lime.system.Orientation;
 import openfl.Vector;
 import openfl.display.Bitmap;
 import openfl.display.BitmapData;
@@ -29,6 +33,7 @@ import openfl.geom.ColorTransform;
 import openfl.geom.Matrix;
 import openfl.geom.Rectangle;
 import openfl.text.TextField;
+import starling.animation.Tween;
 import starling.core.Starling;
 import starling.display.DisplayObject as StarlingDisplayObject;
 import starling.display.DisplayObjectContainer as StarlingContainer;
@@ -146,8 +151,24 @@ class DisplayScaleManager {
 	var currentNeedExpand:Bool = false;
 	var currentViewOption:String = "standard";
 	var currentKeepSideArt:Bool = true;
+	var currentDungeonFovPct:Float = 100.0;
 	var currentHudScale:Float = 1.0;
 	var currentHudSpreadRatio:Float = 0.0;
+	var mobileManagedLayout:Bool = false;
+	var safeInsetLeft:Float = 0.0;
+	var safeInsetTop:Float = 0.0;
+	var safeInsetRight:Float = 0.0;
+	var safeInsetBottom:Float = 0.0;
+
+	// Non-destructive Dungeon FOV zoom tracking (active strictly in RunState).
+	var fovActive:Bool = false;
+	var fovTrackedCam:Null<Camera> = null;
+	var fovBaseDefaultZoom:Float = 1.0;
+	var fovAppliedDefaultZoom:Float = Math.NaN;
+	var fovLastObservedZoom:Float = Math.NaN;
+	var fovLastWrittenScale:Float = 1.0;
+	var fovScaledTween:Null<TweenHandle> = null;
+	var fovTweenVanillaEnd:Float = 1.0;
 	var currentRenderScale:Float = 1.0;
 	var currentUpscalerMode:String = "off";
 	var currentFilterSharpness:Float = 80.0;
@@ -193,6 +214,7 @@ class DisplayScaleManager {
 	var lastQuadH:Int = -1;
 	var pendingBackBufferRefresh:Int = 0;
 	var contextListenerAttached:Bool = false;
+	var orientationListenerAttached:Bool = false;
 
 	public function new(facade:DBFacade, settings:SettingsManager, logFn:String->Void) {
 		this.facade = facade;
@@ -217,6 +239,16 @@ class DisplayScaleManager {
 
 		// Negative priority runs strictly AFTER Facade.updateScaling (0) and SceneGraphManager.onResize (0)
 		stage.addEventListener(Event.RESIZE, onStageResize, false, -100);
+		if (settings != null && settings.isMobile && Application.current != null) {
+			Application.current.onDisplayOrientationChange.add(onMobileOrientationChange);
+			orientationListenerAttached = true;
+		}
+	}
+
+	function onMobileOrientationChange(_:Int, _:Orientation):Void {
+		if (!suppressResizeEvent) {
+			apply();
+		}
 	}
 
 	public inline function setResizeSuppressed(suppressed:Bool):Void {
@@ -249,6 +281,7 @@ class DisplayScaleManager {
 			return;
 		}
 
+		var isMobile = settings.isMobile;
 		var displayMode = settings.getDisplayMode();
 		var targetAspect = settings.getAspectRatioFloat();
 		var resW = settings.getResolutionWidth();
@@ -257,13 +290,59 @@ class DisplayScaleManager {
 		var renderScale = settings.getEffectiveRenderScale();
 		currentViewOption = viewOption;
 		currentKeepSideArt = settings.getKeepSideArt();
+		currentDungeonFovPct = settings.getDungeonFov();
 		currentHudScale = settings.getHudScale();
 		currentHudSpreadRatio = settings.getHudUltrawideSpread();
 		currentRenderScale = renderScale;
 		currentUpscalerMode = settings.getUpscalerMode();
 		currentFilterSharpness = settings.getFilterSharpness();
 		currentDisplayMode = displayMode;
-		var isFullCanvas = (displayMode == "fullscreen" || displayMode == "borderless");
+
+		// Cooperate with mobile builds that already manage dynamic viewWidth/viewHeight.
+		mobileManagedLayout = isMobile && (Math.abs(facade.viewWidth - DESIGN_W) > 1.0 || Math.abs(facade.viewHeight - DESIGN_H) > 1.0);
+		if (mobileManagedLayout) {
+			currentNeedExpand = false;
+			targetWorldOffX = 0.0;
+			targetWorldOffY = 0.0;
+			currentResFactorX = 1.0;
+			currentResFactorY = 1.0;
+			currentStarW = Std.int(Math.max(1.0, Math.round(facade.viewWidth)));
+			currentStarH = Std.int(Math.max(1.0, Math.round(facade.viewHeight)));
+			cachedNeedWatch = true;
+			lastTileVrX = Math.NaN;
+			targetVpX = 0;
+			targetVpY = 0;
+			targetVpW = stageW;
+			targetVpH = stageH;
+			var mobSt = getStarling();
+			if (mobSt != null) {
+				cachedStarling = mobSt;
+				if (mobSt.stage != null) {
+					currentStarW = mobSt.stage.stageWidth;
+					currentStarH = mobSt.stage.stageHeight;
+				}
+				if (mobSt.viewPort != null) {
+					targetVpX = Std.int(mobSt.viewPort.x);
+					targetVpY = Std.int(mobSt.viewPort.y);
+					targetVpW = Std.int(Math.max(1.0, mobSt.viewPort.width));
+					targetVpH = Std.int(Math.max(1.0, mobSt.viewPort.height));
+				}
+				cachedWorldFilterRes = computeWorldFilterResolution();
+				syncStarlingWorldOffset(mobSt);
+				syncStarlingRenderListener(mobSt);
+			}
+			var mobScaleX = currentStarW > 0 ? (targetVpW / currentStarW) : 1.0;
+			var mobScaleY = currentStarH > 0 ? (targetVpH / currentStarH) : 1.0;
+			computeMobileSafeInsets(stageW, stageH, targetVpX, targetVpY, targetVpW, targetVpH, mobScaleX, mobScaleY);
+			syncRunStateVisuals(true);
+			updateStateWatch(cachedNeedWatch);
+			return;
+		}
+
+		var isFullCanvas = !isMobile && (displayMode == "fullscreen" || displayMode == "borderless");
+		if (isMobile) {
+			targetAspect = stageW / stageH;
+		}
 
 		// 1. Determine the outer active canvas box inside stageW x stageH.
 		// In Fullscreen/Borderless + Stretch, fill the full monitor surface edge-to-edge (zero black bars)
@@ -397,6 +476,7 @@ class DisplayScaleManager {
 		targetVpY = vpY;
 		targetVpW = vpW;
 		targetVpH = vpH;
+		computeMobileSafeInsets(stageW, stageH, vpX, vpY, vpW, vpH, rootScaleX, rootScaleY);
 		cachedWorldFilterRes = computeWorldFilterResolution();
 
 		// 3. Apply Flash scalingRoot transform, facade.mViewScale, & full-screen modal curtain.
@@ -483,6 +563,238 @@ class DisplayScaleManager {
 
 		syncRunStateVisuals(true);
 		updateStateWatch(cachedNeedWatch);
+	}
+
+	inline function hasSafeInsets():Bool {
+		return safeInsetLeft > 0.01 || safeInsetTop > 0.01 || safeInsetRight > 0.01 || safeInsetBottom > 0.01;
+	}
+
+	function computeMobileSafeInsets(stageW:Int, stageH:Int, vpX:Int, vpY:Int, vpW:Int, vpH:Int, scaleX:Float, scaleY:Float):Void {
+		safeInsetLeft = 0.0;
+		safeInsetTop = 0.0;
+		safeInsetRight = 0.0;
+		safeInsetBottom = 0.0;
+		if (settings == null || !settings.isMobile || stage == null || stage.window == null || stageW < 1 || stageH < 1) {
+			return;
+		}
+		var disp = stage.window.display;
+		if (disp == null) {
+			return;
+		}
+		try {
+			var bounds = disp.bounds;
+			var safe = disp.safeArea;
+			if (bounds == null || safe == null || bounds.width <= 0 || bounds.height <= 0 || safe.width <= 0 || safe.height <= 0) {
+				return;
+			}
+			var fracL = Math.max(0.0, Math.min(0.25, (safe.x - bounds.x) / bounds.width));
+			var fracT = Math.max(0.0, Math.min(0.25, (safe.y - bounds.y) / bounds.height));
+			var fracR = Math.max(0.0, Math.min(0.25, ((bounds.x + bounds.width) - (safe.x + safe.width)) / bounds.width));
+			var fracB = Math.max(0.0, Math.min(0.25, ((bounds.y + bounds.height) - (safe.y + safe.height)) / bounds.height));
+
+			var insetStageL = Math.max(0.0, fracL * stageW - vpX);
+			var insetStageT = Math.max(0.0, fracT * stageH - vpY);
+			var insetStageR = Math.max(0.0, fracR * stageW - Math.max(0, stageW - (vpX + vpW)));
+			var insetStageB = Math.max(0.0, fracB * stageH - Math.max(0, stageH - (vpY + vpH)));
+
+			var sx = scaleX > 0.001 ? scaleX : 1.0;
+			var sy = scaleY > 0.001 ? scaleY : 1.0;
+			safeInsetLeft = insetStageL / sx;
+			safeInsetTop = insetStageT / sy;
+			safeInsetRight = insetStageR / sx;
+			safeInsetBottom = insetStageB / sy;
+		} catch (e:Dynamic) {
+			if (logFn != null) {
+				logFn("safeArea read skipped: " + Std.string(e));
+			}
+		}
+	}
+
+	static inline function getZoomTween(handle:Null<TweenHandle>):Null<Tween> {
+		if (handle == null || handle.isKilled || handle.isComplete) {
+			return null;
+		}
+		var primary:Dynamic = @:privateAccess handle.mPrimary;
+		return Std.downcast(primary, Tween);
+	}
+
+	static function findZoomPropIndex(tween:Tween):Int {
+		var props:Vector<String> = @:privateAccess tween._properties;
+		if (props == null) {
+			return -1;
+		}
+		for (i in 0...props.length) {
+			if (props[i] == "zoom") {
+				return i;
+			}
+		}
+		return -1;
+	}
+
+	function syncDungeonFov(inRun:Bool):Void {
+		var wantFov = inRun && Math.abs(currentDungeonFovPct - 100.0) > 0.1;
+		var cam:Null<Camera> = (facade != null) ? facade.camera : null;
+		if (!wantFov || cam == null) {
+			if (fovActive) {
+				restoreDungeonFov();
+			}
+			return;
+		}
+
+		if (fovTrackedCam != cam) {
+			if (fovActive && fovTrackedCam != null) {
+				restoreDungeonFov();
+			}
+			fovTrackedCam = cam;
+			fovAppliedDefaultZoom = Math.NaN;
+			fovLastObservedZoom = Math.NaN;
+			fovLastWrittenScale = 1.0;
+			fovScaledTween = null;
+			var rawDef:Float = @:privateAccess cam.mDefaultZoom;
+			fovBaseDefaultZoom = (!Math.isNaN(rawDef) && rawDef > 0.0) ? rawDef : 1.0;
+		}
+
+		var fovScale = 100.0 / currentDungeonFovPct;
+		var minZ:Float = @:privateAccess cam.mMinZoom;
+		var maxZ:Float = @:privateAccess cam.mMaxZoom;
+		if (minZ <= 0.0) minZ = 0.01;
+		if (maxZ < minZ) maxZ = 10.0;
+
+		var curDef:Float = @:privateAccess cam.mDefaultZoom;
+		if (Math.isNaN(fovAppliedDefaultZoom) || Math.isNaN(curDef) || Math.abs(curDef - fovAppliedDefaultZoom) > 0.0005) {
+			fovBaseDefaultZoom = (!Math.isNaN(curDef) && curDef > 0.0) ? curDef : 1.0;
+		}
+		var targetDefault = Math.min(maxZ, Math.max(minZ, fovBaseDefaultZoom * fovScale));
+
+		var prevScale = fovLastWrittenScale > 0.0 ? fovLastWrittenScale : 1.0;
+		var scaleRatio = fovScale / prevScale;
+		var scaleChanged = Math.abs(scaleRatio - 1.0) > 0.0005;
+
+		var curZoom:Float = @:privateAccess cam.mZoom;
+		var tweenHandle:Null<TweenHandle> = @:privateAccess cam.mTweenZoom;
+		var activeTween:Null<Tween> = getZoomTween(tweenHandle);
+		var dirty = false;
+
+		if (!fovActive || Math.isNaN(curDef) || Math.abs(curDef - targetDefault) > 0.0005) {
+			@:privateAccess cam.mDefaultZoom = targetDefault;
+			fovAppliedDefaultZoom = targetDefault;
+		}
+
+		if (activeTween != null) {
+			var zIdx = findZoomPropIndex(activeTween);
+			if (zIdx >= 0) {
+				var starts:Vector<Float> = @:privateAccess activeTween._startValues;
+				var ends:Vector<Float> = @:privateAccess activeTween._endValues;
+				if (starts != null && ends != null && zIdx < starts.length && zIdx < ends.length) {
+					if (fovScaledTween != tweenHandle) {
+						fovScaledTween = tweenHandle;
+						var rawEnd = ends[zIdx];
+						if (Math.abs(rawEnd - targetDefault) <= 0.0005) {
+							fovTweenVanillaEnd = fovBaseDefaultZoom;
+						} else {
+							fovTweenVanillaEnd = rawEnd;
+							ends[zIdx] = Math.min(maxZ, Math.max(minZ, rawEnd * fovScale));
+						}
+						if (!fovActive || (!Math.isNaN(fovLastObservedZoom) && Math.abs(starts[zIdx] - fovLastObservedZoom) > 0.0005)) {
+							if (Math.abs(starts[zIdx] - fovBaseDefaultZoom) <= 0.0005) {
+								starts[zIdx] = targetDefault;
+							}
+						}
+						var nextStartZoom = Math.min(maxZ, Math.max(minZ, curZoom * scaleRatio));
+						if (!fovActive && Math.abs(curZoom - fovBaseDefaultZoom) <= 0.0005) {
+							nextStartZoom = targetDefault;
+						}
+						if (Math.abs(nextStartZoom - curZoom) > 0.0005) {
+							@:privateAccess cam.mZoom = nextStartZoom;
+							dirty = true;
+							curZoom = nextStartZoom;
+						}
+					} else if (scaleChanged) {
+						if (!Math.isNaN(starts[zIdx])) {
+							starts[zIdx] = Math.min(maxZ, Math.max(minZ, starts[zIdx] * scaleRatio));
+						}
+						ends[zIdx] = Math.min(maxZ, Math.max(minZ, fovTweenVanillaEnd * fovScale));
+						var nextZ = Math.min(maxZ, Math.max(minZ, curZoom * scaleRatio));
+						@:privateAccess cam.mZoom = nextZ;
+						dirty = true;
+						curZoom = nextZ;
+					}
+				}
+			}
+		} else {
+			fovScaledTween = null;
+			var gameChangedZoom = !fovActive || Math.isNaN(fovLastObservedZoom) || Math.abs(curZoom - fovLastObservedZoom) > 0.0005;
+			if (gameChangedZoom) {
+				if (Math.abs(curZoom - targetDefault) > 0.0005) {
+					var scaled = Math.min(maxZ, Math.max(minZ, curZoom * fovScale));
+					if (Math.abs(scaled - curZoom) > 0.0005) {
+						@:privateAccess cam.mZoom = scaled;
+						dirty = true;
+						curZoom = scaled;
+					}
+				}
+			} else if (scaleChanged) {
+				var rescaled = Math.min(maxZ, Math.max(minZ, curZoom * scaleRatio));
+				if (Math.abs(rescaled - curZoom) > 0.0005) {
+					@:privateAccess cam.mZoom = rescaled;
+					dirty = true;
+					curZoom = rescaled;
+				}
+			}
+		}
+
+		if (dirty) {
+			@:privateAccess cam.mTransformDirty = true;
+			try {
+				cam.update(null);
+			} catch (_:Dynamic) {}
+		}
+		fovActive = true;
+		fovLastObservedZoom = @:privateAccess cam.mZoom;
+		fovLastWrittenScale = fovScale;
+	}
+
+	function restoreDungeonFov():Void {
+		var cam = fovTrackedCam != null ? fovTrackedCam : (facade != null ? facade.camera : null);
+		if (cam != null && fovActive) {
+			var prevScale = fovLastWrittenScale > 0.0 ? fovLastWrittenScale : 1.0;
+			var minZ:Float = @:privateAccess cam.mMinZoom;
+			var maxZ:Float = @:privateAccess cam.mMaxZoom;
+			if (minZ <= 0.0) minZ = 0.01;
+			if (maxZ < minZ) maxZ = 10.0;
+
+			@:privateAccess cam.mDefaultZoom = fovBaseDefaultZoom;
+			var curZoom:Float = @:privateAccess cam.mZoom;
+			@:privateAccess cam.mZoom = Math.min(maxZ, Math.max(minZ, curZoom / prevScale));
+
+			var tweenHandle:Null<TweenHandle> = @:privateAccess cam.mTweenZoom;
+			var activeTween:Null<Tween> = getZoomTween(tweenHandle);
+			if (activeTween != null && tweenHandle == fovScaledTween) {
+				var zIdx = findZoomPropIndex(activeTween);
+				if (zIdx >= 0) {
+					var starts:Vector<Float> = @:privateAccess activeTween._startValues;
+					var ends:Vector<Float> = @:privateAccess activeTween._endValues;
+					if (starts != null && zIdx < starts.length && !Math.isNaN(starts[zIdx])) {
+						starts[zIdx] = Math.min(maxZ, Math.max(minZ, starts[zIdx] / prevScale));
+					}
+					if (ends != null && zIdx < ends.length) {
+						ends[zIdx] = Math.min(maxZ, Math.max(minZ, fovTweenVanillaEnd));
+					}
+				}
+			}
+			@:privateAccess cam.mTransformDirty = true;
+			try {
+				cam.update(null);
+			} catch (_:Dynamic) {}
+		}
+		fovActive = false;
+		fovTrackedCam = null;
+		fovBaseDefaultZoom = 1.0;
+		fovAppliedDefaultZoom = Math.NaN;
+		fovLastObservedZoom = Math.NaN;
+		fovLastWrittenScale = 1.0;
+		fovScaledTween = null;
+		fovTweenVanillaEnd = 1.0;
 	}
 
 	function syncPopupCurtain(starW:Int, starH:Int):Void {
@@ -861,10 +1173,12 @@ class DisplayScaleManager {
 
 		var fbW = Math.round(lbW * dpr * currentResFactorX);
 		var fbH = Math.round(lbH * dpr * currentResFactorY);
-		var maxTex = (Graphics.maxTextureWidth != null && Graphics.maxTextureWidth > 0)
-			? Std.int(Math.min(4096, Graphics.maxTextureWidth)) : 4096;
-		if (fbW > maxTex || fbH > maxTex) {
-			var s = Math.min(maxTex / fbW, maxTex / fbH);
+		var rawMaxW:Null<Int> = @:privateAccess Graphics.maxTextureWidth;
+		var rawMaxH:Null<Int> = @:privateAccess Graphics.maxTextureHeight;
+		var maxTexW = (rawMaxW != null && rawMaxW > 0) ? rawMaxW : 4096;
+		var maxTexH = (rawMaxH != null && rawMaxH > 0) ? rawMaxH : 4096;
+		if (fbW > maxTexW || fbH > maxTexH) {
+			var s = Math.min(maxTexW / fbW, maxTexH / fbH);
 			fbW = Math.floor(fbW * s);
 			fbH = Math.floor(fbH * s);
 		}
@@ -1401,7 +1715,7 @@ class DisplayScaleManager {
 				return;
 			}
 			st.makeCurrent();
-			worldFilter = new WorldUpscaleFilter();
+			worldFilter = new WorldUpscaleFilter(logFn);
 		}
 		worldFilter.configure(currentUpscalerMode, currentFilterSharpness);
 		worldFilter.setColorMatrix(activeDeathColorMatrix);
@@ -1492,10 +1806,12 @@ class DisplayScaleManager {
 
 		if (world != null) {
 			unwrapCustomWorld(st);
-			if (world.x != targetWorldOffX) world.x = targetWorldOffX;
-			if (world.y != targetWorldOffY) world.y = targetWorldOffY;
-			if (st.root.x != 0) st.root.x = 0;
-			if (st.root.y != 0) st.root.y = 0;
+			if (!mobileManagedLayout) {
+				if (world.x != targetWorldOffX) world.x = targetWorldOffX;
+				if (world.y != targetWorldOffY) world.y = targetWorldOffY;
+				if (st.root.x != 0) st.root.x = 0;
+				if (st.root.y != 0) st.root.y = 0;
+			}
 
 			if (wantScale) {
 				applyWorldFilter(st, world);
@@ -1512,7 +1828,9 @@ class DisplayScaleManager {
 					world.setRequiresRedraw();
 				}
 			}
-			syncTweenLayerOffset();
+			if (!mobileManagedLayout) {
+				syncTweenLayerOffset();
+			}
 			syncStarlingRenderListener(st);
 			return;
 		}
@@ -1604,25 +1922,27 @@ class DisplayScaleManager {
 
 		// In RunState + expanded FOV (Adaptive or Fullscreen Stretch with non-16:9 Aspect Ratio):
 		// reveal expanded dungeon world edge-to-edge (hide letterbox + Town side wings) and anchor Dungeon HUD.
-		var expandRun = (inRun == 1 && currentNeedExpand);
-		var hideStandardSideArt = (currentViewOption == "standard" && !currentKeepSideArt);
-		if (cachedLetterbox != null) {
-			var wantLb = !expandRun && !hideStandardSideArt;
-			if (cachedLetterbox.visible != wantLb) {
-				cachedLetterbox.visible = wantLb;
+		var expandRun = (!mobileManagedLayout && inRun == 1 && currentNeedExpand);
+		if (!mobileManagedLayout) {
+			var hideStandardSideArt = (currentViewOption == "standard" && !currentKeepSideArt);
+			if (cachedLetterbox != null) {
+				var wantLb = !expandRun && !hideStandardSideArt;
+				if (cachedLetterbox.visible != wantLb) {
+					cachedLetterbox.visible = wantLb;
+				}
 			}
-		}
-		var wantSideArt = !expandRun && !hideStandardSideArt;
-		for (art in sideArtObjects) {
-			if (art.visible != wantSideArt) {
-				art.visible = wantSideArt;
+			var wantSideArt = !expandRun && !hideStandardSideArt;
+			for (art in sideArtObjects) {
+				if (art.visible != wantSideArt) {
+					art.visible = wantSideArt;
+				}
 			}
 		}
 
 		// Ensure opaque Starling background clear alpha=0xFF so empty canvas regions never turn transparent/white.
 		var st = getStarling();
 		if (st != null) {
-			if (st.stage != null) {
+			if (!mobileManagedLayout && st.stage != null) {
 				var wantColor:UInt = inRun == 1 ? 0xFF000000 : 0xFF1E0808;
 				if (st.stage.color != wantColor) {
 					st.stage.color = wantColor;
@@ -1631,14 +1951,18 @@ class DisplayScaleManager {
 			syncStarlingRenderListener(st);
 		}
 
-		// Expand TileGrid visibility & anchor HUD strictly in RunState when FOV expands beyond 1920x1080.
-		if (expandRun) {
+		syncDungeonFov(inRun == 1);
+
+		// Expand TileGrid visibility in RunState for Extended View OR Dungeon FOV > 100% (including 16:9 Standard).
+		var needTileExpand = (inRun == 1 && (expandRun || currentDungeonFovPct > 100.5));
+		if (needTileExpand) {
 			attachTileExpandTask();
 		} else {
 			clearExtraTiles();
 			detachTileExpandTask();
 		}
-		hudAnchor.sync(facade, inRun, currentNeedExpand, targetWorldOffX, targetWorldOffY, currentStarW, currentHudScale, currentHudSpreadRatio);
+		hudAnchor.sync(facade, inRun, currentNeedExpand, targetWorldOffX, targetWorldOffY, currentStarW,
+			currentHudScale, currentHudSpreadRatio, safeInsetLeft, safeInsetTop, safeInsetRight, safeInsetBottom);
 	}
 
 	function updateStateWatch(active:Bool):Void {
@@ -1699,13 +2023,15 @@ class DisplayScaleManager {
 				}
 			}
 		}
-		if (currentNeedExpand) {
+		if (!mobileManagedLayout && currentNeedExpand) {
 			syncFadeSprite(currentStarW, currentStarH);
 			syncCutsceneLetterbox(currentStarW, currentStarH);
 		}
 		syncRunStateVisuals(false);
-		if ((lastInRunState == 1 && (currentNeedExpand || Math.abs(currentHudScale - 1.0) > 0.001)) || hudAnchor.isAnchored()) {
-			hudAnchor.sync(facade, lastInRunState, currentNeedExpand, targetWorldOffX, targetWorldOffY, currentStarW, currentHudScale, currentHudSpreadRatio);
+		syncDungeonFov(lastInRunState == 1);
+		if ((lastInRunState == 1 && (currentNeedExpand || Math.abs(currentHudScale - 1.0) > 0.001 || hasSafeInsets())) || hudAnchor.isAnchored()) {
+			hudAnchor.sync(facade, lastInRunState, currentNeedExpand, targetWorldOffX, targetWorldOffY, currentStarW,
+				currentHudScale, currentHudSpreadRatio, safeInsetLeft, safeInsetTop, safeInsetRight, safeInsetBottom);
 		}
 	}
 
@@ -1778,7 +2104,7 @@ class DisplayScaleManager {
 		var maxCol = Math.floor((expRight + 900.0) / 900.0);
 		var minRow = Math.floor((expTop + 900.0) / 900.0);
 		var maxRow = Math.floor((expBottom + 900.0) / 900.0);
-		if ((maxCol - minCol) > 12 || (maxRow - minRow) > 12) {
+		if ((maxCol - minCol) > 18 || (maxRow - minRow) > 18) {
 			return;
 		}
 
@@ -1849,9 +2175,11 @@ class DisplayScaleManager {
 		if (st == null || st.stage == null) {
 			return;
 		}
-		if (lastInRunState == 1 && (currentNeedExpand || Math.abs(currentHudScale - 1.0) > 0.001 || hudAnchor.isAnchored())) {
-			hudAnchor.sync(facade, lastInRunState, currentNeedExpand, targetWorldOffX, targetWorldOffY, currentStarW, currentHudScale, currentHudSpreadRatio);
+		if (lastInRunState == 1 && (currentNeedExpand || Math.abs(currentHudScale - 1.0) > 0.001 || hasSafeInsets() || hudAnchor.isAnchored())) {
+			hudAnchor.sync(facade, lastInRunState, currentNeedExpand, targetWorldOffX, targetWorldOffY, currentStarW,
+				currentHudScale, currentHudSpreadRatio, safeInsetLeft, safeInsetTop, safeInsetRight, safeInsetBottom);
 		}
+		syncDungeonFov(lastInRunState == 1);
 		var vr:Rectangle = null;
 		try {
 			vr = facade.camera.visibleRectangle;
@@ -2182,13 +2510,19 @@ class DisplayScaleManager {
 			stateWatchTask.destroy();
 			stateWatchTask = null;
 		}
+		restoreDungeonFov();
 		hudAnchor.destroy();
 		restoreOverlayIsolation();
 
 		currentNeedExpand = false;
 		currentKeepSideArt = true;
+		currentDungeonFovPct = 100.0;
 		currentHudScale = 1.0;
 		currentHudSpreadRatio = 0.0;
+		safeInsetLeft = 0.0;
+		safeInsetTop = 0.0;
+		safeInsetRight = 0.0;
+		safeInsetBottom = 0.0;
 		targetWorldOffX = 0.0;
 		targetWorldOffY = 0.0;
 		currentStarW = 1920;
@@ -2205,6 +2539,12 @@ class DisplayScaleManager {
 		lastFadeSprite = null;
 		lastCutsceneLb = null;
 
+		if (orientationListenerAttached) {
+			if (Application.current != null) {
+				Application.current.onDisplayOrientationChange.remove(onMobileOrientationChange);
+			}
+			orientationListenerAttached = false;
+		}
 		if (stage != null) {
 			stage.removeEventListener(Event.RESIZE, onStageResize);
 			if (letterboxOverlay != null && letterboxOverlay.parent == stage) {
@@ -2257,12 +2597,12 @@ class DisplayScaleManager {
 		}
 		sideArtObjects.resize(0);
 
-		if (st != null && st.stage != null) {
+		if (!mobileManagedLayout && st != null && st.stage != null) {
 			st.stage.stageWidth = 1920;
 			st.stage.stageHeight = 1080;
 			st.stage.color = 0;
 		}
-		if (stage != null) {
+		if (!mobileManagedLayout && stage != null) {
 			var stageW = stage.stageWidth;
 			var stageH = stage.stageHeight;
 			var s = Math.min(stageW / DESIGN_W, stageH / DESIGN_H);

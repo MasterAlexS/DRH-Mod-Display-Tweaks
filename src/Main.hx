@@ -32,10 +32,14 @@ class Main extends Mod {
 		}
 
 		settingsManager.onReady(facade);
-		windowManager = new WindowManager(facade, settingsManager);
+		windowManager = new WindowManager(facade, settingsManager, logWarning);
 		scaleManager = new DisplayScaleManager(facade, settingsManager, logWarning);
 
-		applyNow(settingsManager.getDisplayMode() != "default" || settingsManager.getMonitorIndex() >= 0);
+		applyNow(!settingsManager.isMobile && (
+			settingsManager.getDisplayMode() != "default"
+			|| settingsManager.getMonitorIndex() >= 0
+			|| settingsManager.getRefreshRate() != "auto"
+		));
 
 		// Run one extra alignment pass after Starling finishes root/context initialization on boot.
 		deferredReadyFrames = 2;

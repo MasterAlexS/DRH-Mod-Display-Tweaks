@@ -1,7 +1,6 @@
 package mods.display_tweaks;
 
 import facade.DBFacade;
-import haxe.Json;
 import lime.system.Display;
 import lime.system.System;
 import mods.api.Context;
@@ -16,8 +15,6 @@ import openfl.geom.Rectangle;
 import openfl.text.TextField;
 import settings.model.SettingChoice;
 import settings.model.SettingDefinition;
-import sys.FileSystem;
-import sys.io.File;
 
 typedef ResolutionEntry = {
 	var value:String;
@@ -29,10 +26,12 @@ typedef ResolutionEntry = {
 
 typedef MonitorProfile = {
 	var display_mode:String;
+	var refresh_rate:String;
 	var aspect_ratio:String;
 	var resolution:String;
 	var view_option:String;
 	var keep_side_art:Bool;
+	var dungeon_fov:Float;
 	var hud_scale:Float;
 	var hud_ultrawide:String;
 	var render_scale:Float;
@@ -44,17 +43,20 @@ typedef MonitorProfile = {
 class SettingsManager {
 	static inline final GAME_MODE_SETTING_ID = "mods.display_tweaks.display_mode";
 	static inline final GAME_MONITOR_ID = "mods.display_tweaks.monitor";
+	static inline final GAME_REFRESH_RATE_ID = "mods.display_tweaks.refresh_rate";
+	static inline final GAME_ASPECT_RATIO_ID = "mods.display_tweaks.aspect_ratio";
 	static inline final GAME_RES_SETTING_ID = "mods.display_tweaks.resolution";
 	static inline final GAME_VIEW_OPTION_ID = "mods.display_tweaks.view_option";
 	static inline final GAME_SIDE_ART_ID = "mods.display_tweaks.keep_side_art";
+	static inline final GAME_DUNGEON_FOV_ID = "mods.display_tweaks.dungeon_fov";
 	static inline final GAME_HUD_ULTRAWIDE_ID = "mods.display_tweaks.hud_ultrawide";
 	static inline final GAME_RENDER_SCALE_ID = "mods.display_tweaks.render_scale";
 	static inline final GAME_UPSCALER_ID = "mods.display_tweaks.upscaler_mode";
 	static inline final GAME_FILTER_PRESET_ID = "mods.display_tweaks.filter_preset";
 	static inline final GAME_SHARPNESS_ID = "mods.display_tweaks.filter_sharpness";
 	static inline final HIDDEN_SETTING_CATEGORY = "_mods_hidden";
-	static inline final MAX_MONITORS = 8;
-	static inline final MONITOR_PROFILES_FILE = "monitor_profiles.json";
+	static inline final MIN_MONITOR_SLOTS = 8;
+	static inline final MONITOR_PROFILES_NAME = "monitor_profiles";
 
 	static final ASPECT_RATIOS:Array<{value:String, label:String, ratio:Float}> = [
 		{value: "16:9", label: "16:9", ratio: 16.0 / 9.0},
@@ -168,15 +170,19 @@ class SettingsManager {
 		{value: "2160x2160", label: "2160x2160", width: 2160, height: 2160, aspectId: "1:1"}
 	];
 
+	public var isMobile(default, null):Bool = false;
+
 	var context:Context;
 	var onScheduleApply:Bool->Void;
 
 	var displayModeChoice:Choice;
 	var monitorChoice:Choice;
+	var refreshRateChoice:Choice;
 	var aspectRatioChoice:Choice;
 	var resolutionChoice:Choice;
 	var viewOptionChoice:Choice;
 	var keepSideArtFlag:Flag;
+	var dungeonFovSlider:Slider;
 	var hudScaleSlider:Slider;
 	var hudUltrawideChoice:Choice;
 	var renderScaleSlider:Slider;
@@ -190,15 +196,20 @@ class SettingsManager {
 	var aspectFloatById:Map<String, Float>;
 	var lastResByAspect:Map<String, String>;
 	var declaredResValues:Map<String, Bool>;
+	var declaredMonitorLabels:Map<Int, String> = new Map();
+	var declaredRefreshRates:Array<Int>;
+	var declaredRefreshValues:Map<String, Bool>;
 	var defaultAspectId:String = "16:9";
 	var defaultResValue:String = "1920x1080";
 
 	var cachedMonitorId:String = "auto";
 	var cachedMonitorIndex:Int = -1;
+	var cachedRefreshRate:String = "auto";
 	var cachedWidth:Int = 1920;
 	var cachedHeight:Int = 1080;
 	var cachedAspect:Float = 16.0 / 9.0;
 	var cachedKeepSideArt:Bool = true;
+	var cachedDungeonFovPct:Float = 100.0;
 	var cachedHudScale:Float = 1.0;
 	var cachedHudUltrawide:String = "center";
 	var cachedHudSpreadRatio:Float = 0.0;
@@ -211,11 +222,7 @@ class SettingsManager {
 	var readyInitialized:Bool = false;
 	var displayListenersAttached:Bool = false;
 
-	var sideArtHomeCategory:String;
-	var hudUltrawideHomeCategory:String;
-	var renderScaleHomeCategory:String;
-	var presetHomeCategory:String;
-	var sharpnessHomeCategory:String;
+	var homeCategories:Map<String, String> = new Map();
 	var lastChangedSettingId:String = GAME_UPSCALER_ID;
 	var pendingListRefresh:Bool = false;
 	var pendingMsoFrames:Int = 0;
@@ -235,12 +242,16 @@ class SettingsManager {
 	public function new(context:Context, onScheduleApply:Bool->Void) {
 		this.context = context;
 		this.onScheduleApply = onScheduleApply;
+		var sysName = Sys.systemName();
+		isMobile = (sysName == "Android" || sysName == "iOS");
 
 		resByValue = new Map<String, ResolutionEntry>();
 		resByAspect = new Map<String, Array<ResolutionEntry>>();
 		aspectFloatById = new Map<String, Float>();
 		lastResByAspect = new Map<String, String>();
 		declaredResValues = new Map<String, Bool>();
+		declaredRefreshRates = [];
+		declaredRefreshValues = new Map<String, Bool>();
 
 		for (ar in ASPECT_RATIOS) {
 			aspectFloatById.set(ar.value, ar.ratio);
@@ -255,6 +266,7 @@ class SettingsManager {
 		}
 
 		registerConnectedDisplayResolutions();
+		collectDeclaredRefreshRates();
 		var startDisp = getStartupDisplay();
 		var startSize = getDisplayNativeSize(startDisp);
 		var startEntry = ensureResolutionEntry(startSize.w, startSize.h, true);
@@ -347,20 +359,27 @@ class SettingsManager {
 		return entry;
 	}
 
+	function registerDisplaySupportedResolutions(disp:Null<Display>):Void {
+		if (disp == null) {
+			return;
+		}
+		var sz = getDisplayNativeSize(disp);
+		ensureResolutionEntry(sz.w, sz.h, true);
+		if (!isMobile && disp.supportedModes != null) {
+			for (m in disp.supportedModes) {
+				if (m != null && m.width >= 320 && m.height >= 240 && m.width >= m.height) {
+					ensureResolutionEntry(m.width, m.height, true);
+				}
+			}
+		}
+	}
+
 	function registerConnectedDisplayResolutions():Void {
 		var count = probeDisplayCount();
 		for (i in 0...count) {
-			var d = System.getDisplay(i);
-			if (d != null) {
-				var sz = getDisplayNativeSize(d);
-				ensureResolutionEntry(sz.w, sz.h, true);
-			}
+			registerDisplaySupportedResolutions(System.getDisplay(i));
 		}
-		var sd = getStartupDisplay();
-		if (sd != null) {
-			var ssz = getDisplayNativeSize(sd);
-			ensureResolutionEntry(ssz.w, ssz.h, true);
-		}
+		registerDisplaySupportedResolutions(getStartupDisplay());
 	}
 
 	static function pickLargestFitting(list:Array<ResolutionEntry>, maxW:Int, maxH:Int):ResolutionEntry {
@@ -373,6 +392,58 @@ class SettingsManager {
 		return best;
 	}
 
+	function collectDeclaredRefreshRates():Void {
+		var seen:Map<Int, Bool> = new Map();
+		if (!isMobile) {
+			var count = probeDisplayCount();
+			for (i in 0...count) {
+				recordDisplayRefreshRates(System.getDisplay(i), seen);
+			}
+			recordDisplayRefreshRates(getStartupDisplay(), seen);
+		}
+		declaredRefreshRates = [for (hz in seen.keys()) hz];
+		declaredRefreshRates.sort(function(a:Int, b:Int):Int return a - b);
+		declaredRefreshValues.set("auto", true);
+		for (hz in declaredRefreshRates) {
+			declaredRefreshValues.set(Std.string(hz), true);
+		}
+	}
+
+	static function recordDisplayRefreshRates(disp:Null<Display>, out:Map<Int, Bool>):Void {
+		if (disp == null) {
+			return;
+		}
+		if (disp.currentMode != null && disp.currentMode.refreshRate > 0) {
+			out.set(disp.currentMode.refreshRate, true);
+		}
+		if (disp.supportedModes != null) {
+			for (m in disp.supportedModes) {
+				if (m != null && m.refreshRate > 0) {
+					out.set(m.refreshRate, true);
+				}
+			}
+		}
+	}
+
+	static function formatMonitorLabel(index:Int, disp:Null<Display>):String {
+		var rawName = disp != null ? disp.name : null;
+		if (rawName != null) {
+			var clean = StringTools.trim(rawName);
+			if (StringTools.startsWith(clean, "\\\\.\\")) {
+				clean = clean.substr(4);
+			}
+			clean = StringTools.trim(clean);
+			var isNumeric = clean.length > 0 && ~/^\d+$/.match(clean);
+			if (clean.length > 0 && !isNumeric) {
+				if (clean.length > 20) {
+					clean = StringTools.trim(clean.substr(0, 20));
+				}
+				return (index + 1) + ": " + clean;
+			}
+		}
+		return "Monitor " + (index + 1);
+	}
+
 	function registerSettings():Void {
 		// Default stays visible only while active before the first choice; it is marked derived in onReady.
 		displayModeChoice = context.settings.choice("display_mode", "Display Mode",
@@ -383,12 +454,24 @@ class SettingsManager {
 				{value: "windowed", label: "Windowed"}
 			], "default");
 
+		var dispCount = probeDisplayCount();
+		var slotCount = dispCount > MIN_MONITOR_SLOTS ? dispCount : MIN_MONITOR_SLOTS;
 		var monitorChoices:Array<Dynamic> = [{value: "auto", label: "Auto"}];
-		for (i in 0...MAX_MONITORS) {
-			monitorChoices.push({value: Std.string(i), label: "Monitor " + (i + 1)});
+		declaredMonitorLabels.clear();
+		for (i in 0...slotCount) {
+			var lbl = (i < dispCount) ? formatMonitorLabel(i, System.getDisplay(i)) : ("Monitor " + (i + 1));
+			declaredMonitorLabels.set(i, lbl.toUpperCase());
+			monitorChoices.push({value: Std.string(i), label: lbl});
 		}
 		monitorChoice = context.settings.choice("monitor", "Monitor",
 			"Target display for Fullscreen, Borderless, and Windowed.", monitorChoices, "auto");
+
+		var allRefreshChoices:Array<Dynamic> = [{value: "auto", label: "Auto"}];
+		for (hz in declaredRefreshRates) {
+			allRefreshChoices.push({value: Std.string(hz), label: hz + " Hz"});
+		}
+		refreshRateChoice = context.settings.choice("refresh_rate", "Refresh Rate",
+			"Fullscreen refresh rate (Auto keeps desktop mode).", allRefreshChoices, "auto");
 
 		var aspectChoices:Array<Dynamic> = [];
 		for (ar in ASPECT_RATIOS) {
@@ -423,6 +506,9 @@ class SettingsManager {
 
 		keepSideArtFlag = context.settings.flag("keep_side_art", "Side Artwork",
 			"Show background side artwork in Standard mode.", true);
+
+		dungeonFovSlider = context.settings.slider("dungeon_fov", "Dungeon FOV",
+			"In-dungeon camera field of view (50% to 150%).", 50, 150, 5, 100, 0);
 
 		hudScaleSlider = context.settings.slider("hud_scale", "HUD Scale",
 			"In-dungeon HUD size percentage (75% to 125%).", 75, 125, 5, 100, 0);
@@ -465,12 +551,25 @@ class SettingsManager {
 			if (applyingMonitorProfile) {
 				return;
 			}
+			lastChangedSettingId = GAME_MODE_SETTING_ID;
+			refreshCachedMetrics();
+			syncFilterVisibility();
 			triggerApply(true);
 			scheduleChoiceValueFit();
 			saveCurrentMonitorProfile();
 		});
 
 		monitorChoice.onChange(onMonitorChanged);
+
+		refreshRateChoice.onChange(function(_) {
+			if (applyingMonitorProfile) {
+				return;
+			}
+			refreshCachedMetrics();
+			triggerApply(displayModeChoice.value == "fullscreen");
+			scheduleChoiceValueFit();
+			saveCurrentMonitorProfile();
+		});
 
 		aspectRatioChoice.onChange(function(newRatio) {
 			if (applyingMonitorProfile) {
@@ -511,6 +610,15 @@ class SettingsManager {
 				return;
 			}
 			cachedKeepSideArt = val;
+			triggerApply(false);
+			saveCurrentMonitorProfile();
+		});
+
+		dungeonFovSlider.onChange(function(val) {
+			if (applyingMonitorProfile) {
+				return;
+			}
+			cachedDungeonFovPct = Math.max(50.0, Math.min(150.0, val));
 			triggerApply(false);
 			saveCurrentMonitorProfile();
 		});
@@ -580,13 +688,6 @@ class SettingsManager {
 		});
 	}
 
-	function getMonitorProfilesPath():String {
-		if (context == null || context.data == null || context.data.length == 0) {
-			return null;
-		}
-		return context.data + "/" + MONITOR_PROFILES_FILE;
-	}
-
 	static function isValidDisplayMode(v:String):Bool {
 		return v == "default" || v == "fullscreen" || v == "borderless" || v == "windowed";
 	}
@@ -601,6 +702,14 @@ class SettingsManager {
 
 	static function isValidUpscalerMode(v:String):Bool {
 		return v == "off" || v == "fsr1" || v == "cas";
+	}
+
+	static function isValidRefreshRateToken(v:String):Bool {
+		if (v == "auto") {
+			return true;
+		}
+		var hz = Std.parseInt(v);
+		return hz != null && hz > 0 && Std.string(hz) == v;
 	}
 
 	static function clampStep(raw:Dynamic, fallback:Float, minVal:Float, maxVal:Float, step:Float):Float {
@@ -624,10 +733,12 @@ class SettingsManager {
 			return null;
 		}
 		var dmRaw:Dynamic = Reflect.field(raw, "display_mode");
+		var rrRaw:Dynamic = Reflect.field(raw, "refresh_rate");
 		var arRaw:Dynamic = Reflect.field(raw, "aspect_ratio");
 		var resRaw:Dynamic = Reflect.field(raw, "resolution");
 		var viewRaw:Dynamic = Reflect.field(raw, "view_option");
 		var sideRaw:Dynamic = Reflect.field(raw, "keep_side_art");
+		var fovRaw:Dynamic = Reflect.field(raw, "dungeon_fov");
 		var hudScaleRaw:Dynamic = Reflect.field(raw, "hud_scale");
 		var hudUwRaw:Dynamic = Reflect.field(raw, "hud_ultrawide");
 		var rsRaw:Dynamic = Reflect.field(raw, "render_scale");
@@ -636,6 +747,7 @@ class SettingsManager {
 		var sharpRaw:Dynamic = Reflect.field(raw, "filter_sharpness");
 
 		var dm = Std.isOfType(dmRaw, String) && isValidDisplayMode(cast dmRaw) ? (cast dmRaw : String) : displayModeChoice.value;
+		var rr = Std.isOfType(rrRaw, String) && isValidRefreshRateToken(cast rrRaw) ? (cast rrRaw : String) : "auto";
 		var ar = Std.isOfType(arRaw, String) && aspectFloatById.exists(cast arRaw) ? (cast arRaw : String) : aspectRatioChoice.value;
 		var res:String = Std.isOfType(resRaw, String) && resByValue.exists(cast resRaw) && declaredResValues.exists(cast resRaw)
 			? (cast resRaw : String) : null;
@@ -656,6 +768,7 @@ class SettingsManager {
 
 		var view = Std.isOfType(viewRaw, String) && isValidViewOption(cast viewRaw) ? (cast viewRaw : String) : viewOptionChoice.value;
 		var keepSide = Std.isOfType(sideRaw, Bool) ? (cast sideRaw : Bool) : keepSideArtFlag.value;
+		var dungeonFov = clampStep(fovRaw, 100.0, 50.0, 150.0, 5.0);
 		var hudScale = clampStep(hudScaleRaw, hudScaleSlider.value, 75.0, 125.0, 5.0);
 		var hudUw = Std.isOfType(hudUwRaw, String) && isValidHudUltrawide(cast hudUwRaw) ? (cast hudUwRaw : String) : hudUltrawideChoice.value;
 		var renderScale = clampStep(rsRaw, renderScaleSlider.value, 10.0, 200.0, 10.0);
@@ -665,10 +778,12 @@ class SettingsManager {
 
 		return {
 			display_mode: dm,
+			refresh_rate: rr,
 			aspect_ratio: ar,
 			resolution: res,
 			view_option: view,
 			keep_side_art: keepSide,
+			dungeon_fov: dungeonFov,
 			hud_scale: hudScale,
 			hud_ultrawide: hudUw,
 			render_scale: renderScale,
@@ -680,19 +795,11 @@ class SettingsManager {
 
 	function loadMonitorProfiles():Void {
 		monitorProfiles.clear();
-		var path = getMonitorProfilesPath();
-		if (path == null) {
+		if (context == null) {
 			return;
 		}
 		try {
-			if (!FileSystem.exists(path)) {
-				return;
-			}
-			var text = File.getContent(path);
-			if (text == null || StringTools.trim(text).length == 0) {
-				return;
-			}
-			var raw:Dynamic = Json.parse(text);
+			var raw:Dynamic = context.load(MONITOR_PROFILES_NAME);
 			if (raw == null) {
 				return;
 			}
@@ -703,29 +810,25 @@ class SettingsManager {
 				}
 			}
 		} catch (e:Dynamic) {
-			if (context != null) {
-				context.log("loadMonitorProfiles failed: " + Std.string(e));
-			}
+			context.log("loadMonitorProfiles failed: " + Std.string(e));
 		}
 	}
 
 	function saveMonitorProfiles():Void {
-		var path = getMonitorProfilesPath();
-		if (path == null) {
+		if (context == null) {
 			return;
 		}
 		try {
-			if (context != null && context.data != null && !FileSystem.exists(context.data)) {
-				FileSystem.createDirectory(context.data);
-			}
 			var out:Dynamic = {};
 			for (key => prof in monitorProfiles) {
 				Reflect.setField(out, key, {
 					display_mode: prof.display_mode,
+					refresh_rate: prof.refresh_rate,
 					aspect_ratio: prof.aspect_ratio,
 					resolution: prof.resolution,
 					view_option: prof.view_option,
 					keep_side_art: prof.keep_side_art,
+					dungeon_fov: prof.dungeon_fov,
 					hud_scale: prof.hud_scale,
 					hud_ultrawide: prof.hud_ultrawide,
 					render_scale: prof.render_scale,
@@ -734,21 +837,21 @@ class SettingsManager {
 					filter_sharpness: prof.filter_sharpness
 				});
 			}
-			File.saveContent(path, Json.stringify(out, null, "\t"));
+			context.save(MONITOR_PROFILES_NAME, out);
 		} catch (e:Dynamic) {
-			if (context != null) {
-				context.log("saveMonitorProfiles failed: " + Std.string(e));
-			}
+			context.log("saveMonitorProfiles failed: " + Std.string(e));
 		}
 	}
 
 	function captureCurrentProfile():MonitorProfile {
 		return {
 			display_mode: displayModeChoice.value,
+			refresh_rate: refreshRateChoice.value,
 			aspect_ratio: aspectRatioChoice.value,
 			resolution: resolutionChoice.value,
 			view_option: viewOptionChoice.value,
 			keep_side_art: keepSideArtFlag.value,
+			dungeon_fov: dungeonFovSlider.value,
 			hud_scale: hudScaleSlider.value,
 			hud_ultrawide: hudUltrawideChoice.value,
 			render_scale: renderScaleSlider.value,
@@ -780,6 +883,11 @@ class SettingsManager {
 			if (isValidDisplayMode(profile.display_mode) && displayModeChoice.value != profile.display_mode) {
 				displayModeChoice.value = profile.display_mode;
 			}
+			var targetRr = (profile.refresh_rate != null && declaredRefreshValues.exists(profile.refresh_rate))
+				? profile.refresh_rate : "auto";
+			if (refreshRateChoice.value != targetRr) {
+				refreshRateChoice.value = targetRr;
+			}
 
 			var targetAr = aspectFloatById.exists(profile.aspect_ratio) ? profile.aspect_ratio : aspectRatioChoice.value;
 			var targetRes:Null<String> = (resByValue.exists(profile.resolution) && declaredResValues.exists(profile.resolution))
@@ -807,6 +915,10 @@ class SettingsManager {
 			}
 			if (keepSideArtFlag.value != profile.keep_side_art) {
 				keepSideArtFlag.value = profile.keep_side_art;
+			}
+			var targetFov = clampStep(profile.dungeon_fov, dungeonFovSlider.value, 50.0, 150.0, 5.0);
+			if (dungeonFovSlider.value != targetFov) {
+				dungeonFovSlider.value = targetFov;
 			}
 			var targetHudScale = clampStep(profile.hud_scale, hudScaleSlider.value, 75.0, 125.0, 5.0);
 			if (hudScaleSlider.value != targetHudScale) {
@@ -871,6 +983,9 @@ class SettingsManager {
 		}
 		applyingMonitorProfile = true;
 		updatingResolution = true;
+		if (refreshRateChoice.value != "auto") {
+			refreshRateChoice.value = "auto";
+		}
 		if (aspectRatioChoice.value != targetAr) {
 			aspectRatioChoice.value = targetAr;
 		}
@@ -898,6 +1013,10 @@ class SettingsManager {
 				applyMonitorProfile(saved);
 				updateResolutionChoices(aspectRatioChoice.value, false);
 				refreshCachedMetrics();
+				if (!isMobile) {
+					updateRefreshRateChoices();
+					refreshCachedMetrics();
+				}
 				syncFilterVisibility();
 				saveMonitorProfiles();
 				if (findOpenSettingsPopup() != null) {
@@ -907,6 +1026,10 @@ class SettingsManager {
 				detectAndApplyMonitorDefaults(newMon);
 				updateResolutionChoices(aspectRatioChoice.value, false);
 				refreshCachedMetrics();
+				if (!isMobile) {
+					updateRefreshRateChoices();
+					refreshCachedMetrics();
+				}
 				syncFilterVisibility();
 				monitorProfiles.set(newMon, captureCurrentProfile());
 				saveMonitorProfiles();
@@ -954,7 +1077,9 @@ class SettingsManager {
 		markDefaultDisplayModeDerived();
 		loadMonitorProfiles();
 		var startupMonitorId = monitorChoice.value;
-		updateMonitorChoices();
+		if (!isMobile) {
+			updateMonitorChoices();
+		}
 		activeMonitorId = monitorChoice.value;
 		if (monitorChoice.value != startupMonitorId && monitorProfiles.exists(activeMonitorId)) {
 			applyMonitorProfile(monitorProfiles.get(activeMonitorId));
@@ -964,6 +1089,9 @@ class SettingsManager {
 		}
 		refreshCachedMetrics();
 		updateResolutionChoices(ratio, false);
+		if (!isMobile) {
+			updateRefreshRateChoices();
+		}
 		if (currentEntry != null) {
 			lastResByAspect.set(ratio, currentRes);
 		}
@@ -973,7 +1101,9 @@ class SettingsManager {
 		saveMonitorProfiles();
 		readyInitialized = true;
 		attachPopupLayerListener();
-		attachDisplayListeners();
+		if (!isMobile) {
+			attachDisplayListeners();
+		}
 	}
 
 	public function dispose():Void {
@@ -1039,20 +1169,10 @@ class SettingsManager {
 	}
 
 	function getActiveHomeCategory():String {
-		if (renderScaleHomeCategory != null) {
-			return renderScaleHomeCategory;
-		}
-		if (presetHomeCategory != null) {
-			return presetHomeCategory;
-		}
-		if (sharpnessHomeCategory != null) {
-			return sharpnessHomeCategory;
-		}
-		if (sideArtHomeCategory != null) {
-			return sideArtHomeCategory;
-		}
-		if (hudUltrawideHomeCategory != null) {
-			return hudUltrawideHomeCategory;
+		for (_ => cat in homeCategories) {
+			if (cat != null && cat.length > 0 && cat != HIDDEN_SETTING_CATEGORY) {
+				return cat;
+			}
 		}
 		return "mods";
 	}
@@ -1062,25 +1182,11 @@ class SettingsManager {
 			return;
 		}
 		var catalog = facade.settingsModel.catalog;
-		var rsDef = catalog.getDefinition(GAME_RENDER_SCALE_ID);
-		if (rsDef != null && renderScaleHomeCategory != null && rsDef.category == HIDDEN_SETTING_CATEGORY) {
-			rsDef.category = renderScaleHomeCategory;
-		}
-		var presetDef = catalog.getDefinition(GAME_FILTER_PRESET_ID);
-		if (presetDef != null && presetHomeCategory != null && presetDef.category == HIDDEN_SETTING_CATEGORY) {
-			presetDef.category = presetHomeCategory;
-		}
-		var sharpDef = catalog.getDefinition(GAME_SHARPNESS_ID);
-		if (sharpDef != null && sharpnessHomeCategory != null && sharpDef.category == HIDDEN_SETTING_CATEGORY) {
-			sharpDef.category = sharpnessHomeCategory;
-		}
-		var sideArtDef = catalog.getDefinition(GAME_SIDE_ART_ID);
-		if (sideArtDef != null && sideArtHomeCategory != null && sideArtDef.category == HIDDEN_SETTING_CATEGORY) {
-			sideArtDef.category = sideArtHomeCategory;
-		}
-		var hudUwDef = catalog.getDefinition(GAME_HUD_ULTRAWIDE_ID);
-		if (hudUwDef != null && hudUltrawideHomeCategory != null && hudUwDef.category == HIDDEN_SETTING_CATEGORY) {
-			hudUwDef.category = hudUltrawideHomeCategory;
+		for (id => homeCat in homeCategories) {
+			var def = catalog.getDefinition(id);
+			if (def != null && homeCat != null && def.category == HIDDEN_SETTING_CATEGORY) {
+				def.category = homeCat;
+			}
 		}
 	}
 
@@ -1144,6 +1250,10 @@ class SettingsManager {
 				updateResolutionChoices(aspectRatioChoice.value, false);
 				lastResByAspect.set(aspectRatioChoice.value, resolutionChoice.value);
 				refreshCachedMetrics();
+				if (!isMobile) {
+					updateRefreshRateChoices();
+					refreshCachedMetrics();
+				}
 				syncFilterVisibility();
 				saveCurrentMonitorProfile(activeMonitorId);
 				triggerApply(true);
@@ -1455,6 +1565,7 @@ class SettingsManager {
 		displayListenersAttached = true;
 		Display.onConnect.add(onDisplayConnected);
 		Display.onDisconnect.add(onDisplayDisconnected);
+		Display.onMove.add(onDisplayMoved);
 	}
 
 	function detachDisplayListeners():Void {
@@ -1464,11 +1575,14 @@ class SettingsManager {
 		displayListenersAttached = false;
 		Display.onConnect.remove(onDisplayConnected);
 		Display.onDisconnect.remove(onDisplayDisconnected);
+		Display.onMove.remove(onDisplayMoved);
 	}
 
 	function onDisplayConnected(_:Display):Void {
 		var prev = monitorChoice.value;
 		updateMonitorChoices();
+		refreshCachedMetrics();
+		updateRefreshRateChoices();
 		refreshCachedMetrics();
 		if (readyInitialized && monitorChoice.value == prev) {
 			triggerApply(true);
@@ -1479,14 +1593,31 @@ class SettingsManager {
 		var prev = monitorChoice.value;
 		updateMonitorChoices();
 		refreshCachedMetrics();
+		updateRefreshRateChoices();
+		refreshCachedMetrics();
+		if (readyInitialized && monitorChoice.value == prev) {
+			triggerApply(true);
+		}
+	}
+
+	function onDisplayMoved(_:Int):Void {
+		var prev = monitorChoice.value;
+		updateMonitorChoices();
+		refreshCachedMetrics();
+		updateRefreshRateChoices();
+		refreshCachedMetrics();
 		if (readyInitialized && monitorChoice.value == prev) {
 			triggerApply(true);
 		}
 	}
 
 	static function probeDisplayCount():Int {
+		var n = System.numDisplays;
+		if (n > 0) {
+			return n;
+		}
 		var count = 0;
-		while (count < MAX_MONITORS && System.getDisplay(count) != null) {
+		while (count < 32 && System.getDisplay(count) != null) {
 			count++;
 		}
 		return count > 0 ? count : 1;
@@ -1497,7 +1628,7 @@ class SettingsManager {
 
 		if (monitorChoice.value != "auto") {
 			var idx = Std.parseInt(monitorChoice.value);
-			if (idx == null || idx < 0 || idx >= count) {
+			if (idx == null || idx < 0 || idx >= count || !declaredMonitorLabels.exists(idx)) {
 				monitorChoice.value = "auto";
 			}
 		}
@@ -1508,10 +1639,83 @@ class SettingsManager {
 				def.choices.length = 0;
 				def.choices.push(new SettingChoice("AUTO", null, null, false));
 				for (i in 0...count) {
-					def.choices.push(new SettingChoice("MONITOR " + (i + 1), null, null, false));
+					var lbl = declaredMonitorLabels.get(i);
+					if (lbl != null) {
+						def.choices.push(new SettingChoice(lbl, null, null, false));
+					}
 				}
 			}
 		}
+	}
+
+	function updateRefreshRateChoices():Void {
+		var disp = resolveDisplayForMonitorId(activeMonitorId);
+		var natSz = getDisplayNativeSize(disp);
+		var matched:Map<Int, Bool> = new Map();
+		var allModes:Map<Int, Bool> = new Map();
+		if (disp != null && disp.supportedModes != null) {
+			for (m in disp.supportedModes) {
+				if (m == null || m.refreshRate <= 0) {
+					continue;
+				}
+				if (declaredRefreshValues.exists(Std.string(m.refreshRate))) {
+					allModes.set(m.refreshRate, true);
+					if ((m.width == natSz.w && m.height == natSz.h) || (m.width == cachedWidth && m.height == cachedHeight)) {
+						matched.set(m.refreshRate, true);
+					}
+				}
+			}
+		}
+		var activeRates:Array<Int> = [for (hz in matched.keys()) hz];
+		if (activeRates.length == 0) {
+			activeRates = [for (hz in allModes.keys()) hz];
+		}
+		if (activeRates.length == 0 && disp != null && disp.currentMode != null && disp.currentMode.refreshRate > 0) {
+			var curHz = disp.currentMode.refreshRate;
+			if (declaredRefreshValues.exists(Std.string(curHz))) {
+				activeRates.push(curHz);
+			}
+		}
+		activeRates.sort(function(a:Int, b:Int):Int return a - b);
+
+		if (refreshRateChoice != null && refreshRateChoice.value != "auto" && activeRates.length > 0) {
+			var curParsed = Std.parseInt(refreshRateChoice.value);
+			if (curParsed == null || activeRates.indexOf(curParsed) < 0) {
+				var prevApplying = applyingMonitorProfile;
+				applyingMonitorProfile = true;
+				refreshRateChoice.value = "auto";
+				applyingMonitorProfile = prevApplying;
+			}
+		}
+
+		if (facade != null && facade.settingsModel != null && facade.settingsModel.catalog != null) {
+			var def:SettingDefinition = facade.settingsModel.catalog.getDefinition(GAME_REFRESH_RATE_ID);
+			if (def != null && def.choices != null) {
+				def.choices.length = 0;
+				def.choices.push(new SettingChoice("AUTO", null, null, false));
+				for (hz in activeRates) {
+					def.choices.push(new SettingChoice(hz + " HZ", null, null, false));
+				}
+			}
+		}
+	}
+
+	function setSettingVisible(catalog:Dynamic, id:String, visible:Bool):Bool {
+		var def:SettingDefinition = catalog.getDefinition(id);
+		if (def == null) {
+			return false;
+		}
+		var homeCat = homeCategories.get(id);
+		if (homeCat == null && def.category != HIDDEN_SETTING_CATEGORY) {
+			homeCat = def.category;
+			homeCategories.set(id, homeCat);
+		}
+		var targetCat = visible ? (homeCat != null ? homeCat : "mods") : HIDDEN_SETTING_CATEGORY;
+		if (def.category != targetCat) {
+			def.category = targetCat;
+			return true;
+		}
+		return false;
 	}
 
 	function syncFilterVisibility():Void {
@@ -1519,80 +1723,24 @@ class SettingsManager {
 			return;
 		}
 		var catalog = facade.settingsModel.catalog;
-		var rsDef = catalog.getDefinition(GAME_RENDER_SCALE_ID);
-		var presetDef = catalog.getDefinition(GAME_FILTER_PRESET_ID);
-		var sharpDef = catalog.getDefinition(GAME_SHARPNESS_ID);
-		var sideArtDef = catalog.getDefinition(GAME_SIDE_ART_ID);
-		var hudUwDef = catalog.getDefinition(GAME_HUD_ULTRAWIDE_ID);
-
 		var visChanged = false;
-		if (sideArtDef != null) {
-			if (sideArtHomeCategory == null && sideArtDef.category != HIDDEN_SETTING_CATEGORY) {
-				sideArtHomeCategory = sideArtDef.category;
-			}
-			var isStandard = viewOptionChoice != null && viewOptionChoice.value == "standard";
-			var targetSideCat = isStandard
-				? (sideArtHomeCategory != null ? sideArtHomeCategory : "mods")
-				: HIDDEN_SETTING_CATEGORY;
-			if (sideArtDef.category != targetSideCat) {
-				sideArtDef.category = targetSideCat;
-				visChanged = true;
-			}
-		}
 
-		if (hudUwDef != null) {
-			if (hudUltrawideHomeCategory == null && hudUwDef.category != HIDDEN_SETTING_CATEGORY) {
-				hudUltrawideHomeCategory = hudUwDef.category;
-			}
-			var isExtended = viewOptionChoice != null && viewOptionChoice.value != "standard";
-			var targetHudUwCat = isExtended
-				? (hudUltrawideHomeCategory != null ? hudUltrawideHomeCategory : "mods")
-				: HIDDEN_SETTING_CATEGORY;
-			if (hudUwDef.category != targetHudUwCat) {
-				hudUwDef.category = targetHudUwCat;
-				visChanged = true;
-			}
-		}
+		var showDesktop = !isMobile;
+		var isFullscreen = displayModeChoice != null && displayModeChoice.value == "fullscreen";
+		if (setSettingVisible(catalog, GAME_MODE_SETTING_ID, showDesktop)) visChanged = true;
+		if (setSettingVisible(catalog, GAME_MONITOR_ID, showDesktop)) visChanged = true;
+		if (setSettingVisible(catalog, GAME_REFRESH_RATE_ID, showDesktop && isFullscreen)) visChanged = true;
+		if (setSettingVisible(catalog, GAME_ASPECT_RATIO_ID, showDesktop)) visChanged = true;
+		if (setSettingVisible(catalog, GAME_RES_SETTING_ID, showDesktop)) visChanged = true;
 
-		if (rsDef != null) {
-			if (renderScaleHomeCategory == null && rsDef.category != HIDDEN_SETTING_CATEGORY) {
-				renderScaleHomeCategory = rsDef.category;
-			}
-			var hideRenderScale = (cachedUpscalerMode == "fsr1" && cachedFilterPreset != "custom");
-			var targetRsCat = hideRenderScale
-				? HIDDEN_SETTING_CATEGORY
-				: (renderScaleHomeCategory != null ? renderScaleHomeCategory : "mods");
-			if (rsDef.category != targetRsCat) {
-				rsDef.category = targetRsCat;
-				visChanged = true;
-			}
-		}
+		var isStandard = viewOptionChoice != null && viewOptionChoice.value == "standard";
+		if (setSettingVisible(catalog, GAME_SIDE_ART_ID, isStandard)) visChanged = true;
+		if (setSettingVisible(catalog, GAME_HUD_ULTRAWIDE_ID, !isStandard)) visChanged = true;
 
-		if (presetDef != null) {
-			if (presetHomeCategory == null && presetDef.category != HIDDEN_SETTING_CATEGORY) {
-				presetHomeCategory = presetDef.category;
-			}
-			var targetPresetCat = cachedUpscalerMode == "fsr1"
-				? (presetHomeCategory != null ? presetHomeCategory : "mods")
-				: HIDDEN_SETTING_CATEGORY;
-			if (presetDef.category != targetPresetCat) {
-				presetDef.category = targetPresetCat;
-				visChanged = true;
-			}
-		}
-
-		if (sharpDef != null) {
-			if (sharpnessHomeCategory == null && sharpDef.category != HIDDEN_SETTING_CATEGORY) {
-				sharpnessHomeCategory = sharpDef.category;
-			}
-			var targetSharpCat = (cachedUpscalerMode == "fsr1" || cachedUpscalerMode == "cas")
-				? (sharpnessHomeCategory != null ? sharpnessHomeCategory : "mods")
-				: HIDDEN_SETTING_CATEGORY;
-			if (sharpDef.category != targetSharpCat) {
-				sharpDef.category = targetSharpCat;
-				visChanged = true;
-			}
-		}
+		var hideRenderScale = (cachedUpscalerMode == "fsr1" && cachedFilterPreset != "custom");
+		if (setSettingVisible(catalog, GAME_RENDER_SCALE_ID, !hideRenderScale)) visChanged = true;
+		if (setSettingVisible(catalog, GAME_FILTER_PRESET_ID, cachedUpscalerMode == "fsr1")) visChanged = true;
+		if (setSettingVisible(catalog, GAME_SHARPNESS_ID, cachedUpscalerMode == "fsr1" || cachedUpscalerMode == "cas")) visChanged = true;
 
 		if (readyInitialized && visChanged && findOpenSettingsPopup() != null) {
 			scheduleSettingsListRefresh();
@@ -1622,6 +1770,10 @@ class SettingsManager {
 		}
 		updateResolutionChoices(newRatio, true);
 		refreshCachedMetrics();
+		if (!isMobile) {
+			updateRefreshRateChoices();
+			refreshCachedMetrics();
+		}
 		syncFilterVisibility();
 	}
 
@@ -1637,10 +1789,14 @@ class SettingsManager {
 			}
 		}
 		refreshCachedMetrics();
+		if (!isMobile) {
+			updateRefreshRateChoices();
+			refreshCachedMetrics();
+		}
 		syncFilterVisibility();
-		// Always reconfigure window if in Windowed, and always refresh viewport/backbuffer (handles Fullscreen too)
+		// Always reconfigure window if in Windowed (or Fullscreen with explicit Hz), and always refresh viewport/backbuffer.
 		var mode = displayModeChoice.value;
-		triggerApply(mode == "windowed");
+		triggerApply(mode == "windowed" || (mode == "fullscreen" && refreshRateChoice.value != "auto"));
 	}
 
 	function updateResolutionChoices(ratio:String, pickBest:Bool):Void {
@@ -1750,6 +1906,8 @@ class SettingsManager {
 		cachedMonitorId = monitorChoice != null ? monitorChoice.value : "auto";
 		var parsedIdx = cachedMonitorId == "auto" ? null : Std.parseInt(cachedMonitorId);
 		cachedMonitorIndex = (parsedIdx != null && parsedIdx >= 0) ? parsedIdx : -1;
+		cachedRefreshRate = (refreshRateChoice != null && declaredRefreshValues.exists(refreshRateChoice.value))
+			? refreshRateChoice.value : "auto";
 
 		var resVal = resolutionChoice != null ? resolutionChoice.value : defaultResValue;
 		var entry = resByValue.get(resVal);
@@ -1772,6 +1930,7 @@ class SettingsManager {
 			? (cachedWidth / cachedHeight)
 			: (ratioVal != null ? ratioVal : (16.0 / 9.0));
 		cachedKeepSideArt = keepSideArtFlag != null ? keepSideArtFlag.value : true;
+		cachedDungeonFovPct = dungeonFovSlider != null ? Math.max(50.0, Math.min(150.0, dungeonFovSlider.value)) : 100.0;
 		cachedHudScale = hudScaleSlider != null ? Math.max(0.75, Math.min(1.25, hudScaleSlider.value / 100.0)) : 1.0;
 		cachedHudUltrawide = hudUltrawideChoice != null ? hudUltrawideChoice.value : "center";
 		cachedHudSpreadRatio = switch (cachedHudUltrawide) {
@@ -1812,6 +1971,10 @@ class SettingsManager {
 		return cachedMonitorIndex;
 	}
 
+	public inline function getRefreshRate():String {
+		return cachedRefreshRate;
+	}
+
 	public inline function getAspectRatioId():String {
 		return aspectRatioChoice.value;
 	}
@@ -1834,6 +1997,10 @@ class SettingsManager {
 
 	public inline function getKeepSideArt():Bool {
 		return cachedKeepSideArt;
+	}
+
+	public inline function getDungeonFov():Float {
+		return cachedDungeonFovPct;
 	}
 
 	public inline function getHudScale():Float {
