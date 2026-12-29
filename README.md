@@ -9,7 +9,7 @@ Adds display mode, refresh rate, per-monitor profile, aspect ratio, global resol
 
 - **Display Mode**: Starts on **Default** (preserves startup mode), then switches between **Fullscreen**, true **Borderless** (Windows; desktop fullscreen on Linux), and **Windowed** (**F11** / **Alt+Enter** toggles Fullscreen).
 - **Monitor & Profiles**: Picks **Auto** or **Monitor 1..N**, handles hotplug connect/disconnect, and atomically saves/restores settings per monitor (`monitor_profiles.json` via API `1.8.0`).
-- **Refresh Rate**: Lists supported Hz rates in **Fullscreen** (**Auto** keeps desktop fullscreen; a specific Hz uses exclusive fullscreen and adds the rate to the game's FPS choices).
+- **Refresh Rate**: Lists supported Hz rates in **Fullscreen** (**Auto** or the monitor's current Hz keeps desktop fullscreen; other Hz rates use exclusive fullscreen, debounced for quick browsing, and register with the game's FPS choices).
 - **Aspect Ratio & Resolution**: Auto-detects native aspect ratio and resolution on first launch/reset; supports **16:9**, **16:10**, **21:9**, **4:3**, **32:9**, **5:4**, **3:2**, and **1:1** across 90+ resolutions (window size in **Windowed**, global render resolution in **Fullscreen**/**Borderless**).
 - **View Option**:
   - **Standard** — Centered `16:9` framing.

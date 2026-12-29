@@ -193,6 +193,14 @@ class WindowManager {
 		}
 	}
 
+	function isDesktopRefreshMatch(disp:Null<Display>, targetHz:Int):Bool {
+		if (targetHz <= 0 || settings == null) {
+			return false;
+		}
+		var info = settings.getDesktopInfo(disp);
+		return info != null && info.refreshRate > 0 && info.refreshRate == targetHz;
+	}
+
 	function findBestDisplayMode(disp:Null<Display>, targetHz:Int, targetW:Int, targetH:Int):Null<DisplayMode> {
 		if (disp == null || disp.supportedModes == null || targetHz <= 0) {
 			return null;
@@ -200,7 +208,12 @@ class WindowManager {
 		var natW = 0;
 		var natH = 0;
 		var prefFmt:Dynamic = null;
-		if (disp.currentMode != null && disp.currentMode.width > 0 && disp.currentMode.height > 0) {
+		var deskInfo = settings != null ? settings.getDesktopInfo(disp) : null;
+		if (deskInfo != null && deskInfo.width > 0 && deskInfo.height > 0) {
+			natW = deskInfo.width;
+			natH = deskInfo.height;
+			prefFmt = deskInfo.pixelFormat;
+		} else if (disp.currentMode != null && disp.currentMode.width > 0 && disp.currentMode.height > 0) {
 			natW = disp.currentMode.width;
 			natH = disp.currentMode.height;
 			prefFmt = disp.currentMode.pixelFormat;
@@ -245,7 +258,10 @@ class WindowManager {
 	}
 
 	function clearExclusiveDisplayMode(win:Window):Void {
-		if (win == null || (!exclusiveModeActive && appliedRefreshRate == "auto")) {
+		if (win == null || !exclusiveModeActive) {
+			if (settings != null) {
+				settings.exclusiveModeLocked = false;
+			}
 			return;
 		}
 		try {
@@ -263,6 +279,9 @@ class WindowManager {
 			}
 		}
 		exclusiveModeActive = false;
+		if (settings != null) {
+			settings.exclusiveModeLocked = false;
+		}
 		appliedModeW = 0;
 		appliedModeH = 0;
 		appliedModeHz = 0;
@@ -287,6 +306,12 @@ class WindowManager {
 			moveToMonitor:Bool, targetRefresh:String, targetW:Int, targetH:Int):Void {
 		var targetHz:Null<Int> = (targetRefresh != null && targetRefresh != "auto") ? Std.parseInt(targetRefresh) : null;
 		if (targetHz != null && targetHz > 0) {
+			if (isDesktopRefreshMatch(targetDisp, targetHz)) {
+				clearExclusiveDisplayMode(win);
+				enterDesktopFullscreen(win, desk, moveToMonitor);
+				notifyGameFrameRates(targetHz);
+				return;
+			}
 			var matched = findBestDisplayMode(targetDisp, targetHz, targetW, targetH);
 			if (matched != null) {
 				if (moveToMonitor) {
@@ -315,6 +340,10 @@ class WindowManager {
 					try {
 						win.minimizeOnFocusLoss = false;
 					} catch (_:Dynamic) {}
+					if (settings != null) {
+						settings.getDesktopInfo(targetDisp);
+						settings.exclusiveModeLocked = true;
+					}
 					var modeSetOk = false;
 					try {
 						win.displayMode = matched;
@@ -376,13 +405,16 @@ class WindowManager {
 			targetRefresh = "auto";
 		}
 		var targetHz:Null<Int> = (mode == "fullscreen" && targetRefresh != "auto") ? Std.parseInt(targetRefresh) : null;
-		var matchedMode:Null<DisplayMode> = (mode == "fullscreen" && targetHz != null && targetHz > 0)
+		var matchesDesktopHz = (mode == "fullscreen" && targetHz != null && targetHz > 0 && isDesktopRefreshMatch(targetDisp, targetHz));
+		var matchedMode:Null<DisplayMode> = (mode == "fullscreen" && !matchesDesktopHz && targetHz != null && targetHz > 0)
 			? findBestDisplayMode(targetDisp, targetHz, targetW, targetH)
 			: null;
 		var refreshChanged = false;
 		if (mode == "fullscreen") {
 			if (appliedRefreshRate != targetRefresh) {
 				refreshChanged = true;
+			} else if (matchesDesktopHz) {
+				refreshChanged = exclusiveModeActive;
 			} else if (matchedMode != null) {
 				refreshChanged = !exclusiveModeActive
 					|| appliedModeW != matchedMode.width

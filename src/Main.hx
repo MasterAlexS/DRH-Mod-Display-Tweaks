@@ -3,10 +3,13 @@ package mods.display_tweaks;
 import facade.DBFacade;
 import mods.api.Context;
 import mods.api.Mod;
+import openfl.Lib;
 import openfl.display.Stage;
 import openfl.events.Event;
 
 class Main extends Mod {
+	static inline final REFRESH_DEBOUNCE_MS:Int = 450;
+
 	var context:Context;
 	var settingsManager:SettingsManager;
 	var windowManager:WindowManager;
@@ -14,6 +17,8 @@ class Main extends Mod {
 
 	var pendingWindow:Bool = false;
 	var flushScheduled:Bool = false;
+	var refreshDebounceActive:Bool = false;
+	var refreshApplyDeadlineMs:Int = 0;
 	var deferredReadyFrames:Int = 0;
 
 	public function new() {
@@ -59,11 +64,23 @@ class Main extends Mod {
 		}
 	}
 
-	function scheduleApply(reconfigureWindow:Bool):Void {
+	function scheduleApply(reconfigureWindow:Bool, debounceRefresh:Bool = false):Void {
+		var stage:Stage = context != null && context.core != null && context.core.facade != null ? context.core.facade.stageRef : null;
+		if (reconfigureWindow && debounceRefresh) {
+			if (stage != null) {
+				refreshApplyDeadlineMs = Lib.getTimer() + REFRESH_DEBOUNCE_MS;
+				if (!refreshDebounceActive) {
+					refreshDebounceActive = true;
+					stage.addEventListener(Event.ENTER_FRAME, onRefreshDebounceFrame, false, -50);
+				}
+				return;
+			}
+		} else if (reconfigureWindow) {
+			cancelRefreshDebounce();
+		}
 		if (reconfigureWindow) {
 			pendingWindow = true;
 		}
-		var stage:Stage = context != null && context.core != null && context.core.facade != null ? context.core.facade.stageRef : null;
 		if (stage == null) {
 			applyNow(pendingWindow);
 			pendingWindow = false;
@@ -72,6 +89,25 @@ class Main extends Mod {
 		if (!flushScheduled) {
 			flushScheduled = true;
 			stage.addEventListener(Event.EXIT_FRAME, onFlushApply, false, -50);
+		}
+	}
+
+	function onRefreshDebounceFrame(_:Event):Void {
+		if (Lib.getTimer() < refreshApplyDeadlineMs) {
+			return;
+		}
+		cancelRefreshDebounce();
+		scheduleApply(true, false);
+	}
+
+	function cancelRefreshDebounce():Void {
+		if (!refreshDebounceActive) {
+			return;
+		}
+		refreshDebounceActive = false;
+		var stage:Stage = context != null && context.core != null && context.core.facade != null ? context.core.facade.stageRef : null;
+		if (stage != null) {
+			stage.removeEventListener(Event.ENTER_FRAME, onRefreshDebounceFrame);
 		}
 	}
 
@@ -109,6 +145,7 @@ class Main extends Mod {
 	}
 
 	override public function dispose():Void {
+		cancelRefreshDebounce();
 		var stage:Stage = context != null && context.core != null && context.core.facade != null ? context.core.facade.stageRef : null;
 		if (stage != null) {
 			stage.removeEventListener(Event.ENTER_FRAME, onBootDeferredSync);

@@ -27,6 +27,8 @@ import openfl.display.Stage;
 import openfl.display.Stage3D;
 import openfl.display3D.Context3D;
 import openfl.display3D.VertexBuffer3D;
+import openfl.display3D._internal.Context3DState;
+import openfl.display3D.textures.TextureBase;
 import openfl.events.Event;
 import openfl.events.RenderEvent;
 import openfl.geom.ColorTransform;
@@ -94,8 +96,10 @@ class DisplayScaleManager {
 
 	// Guards OpenFL Context3D.__contextState.renderToTexture against child FilterHelper allocations while worldRTT is active.
 	static var sCachedCtx3D:Context3D;
-	static var sCachedCtxState:Dynamic;
-	static var sCachedState:Dynamic;
+	static var sCachedCtxState:Context3DState;
+	static var sCachedState:Context3DState;
+	static var sCachedRttBase:TextureBase;
+	static var sCachedRttFbo:Dynamic;
 	var hookedPainter:Painter;
 	var painterBatchHooks:Array<{ field:String, bp:BatchProcessor, orig:Dynamic, wrapped:Dynamic }> = [];
 
@@ -127,11 +131,14 @@ class DisplayScaleManager {
 	var cachedFlashRootCount:Int = -1;
 
 	// SceneGraphComponent.mFadeSprite (layer 100) and LetterboxEffect.mRectSprite (layer 100) Extended View state.
+	var cachedSceneGraphCls:Dynamic = null;
+	var sceneGraphClsResolved:Bool = false;
 	var lastFadeSprite:Dynamic = null;
 	var lastFadeX:Float = 0.0;
 	var lastFadeY:Float = 0.0;
 	var lastFadeW:Float = -1.0;
 	var lastFadeH:Float = -1.0;
+	var lastCutsceneEff:Dynamic = null;
 	var lastCutsceneLb:Dynamic = null;
 	var lastCutsceneLbW:Int = -1;
 	var lastCutsceneLbH:Int = -1;
@@ -193,9 +200,12 @@ class DisplayScaleManager {
 	var extraVisibleTiles:Array<Tile> = [];
 	var nextExtraTiles:Array<Tile> = [];
 	var nonNullTiles:Array<Tile> = [];
-	var attemptedFillerCells:Map<String, Bool> = new Map();
-	var outerFillerTiles:Map<String, Tile> = new Map();
+	var attemptedFillerCells:Map<Int, Bool> = new Map();
+	var outerFillerTiles:Map<Int, Tile> = new Map();
 	var outerFillerList:Array<Tile> = [];
+	var cachedFillerId:Null<String> = null;
+	var cachedFillerIdFloor:Dynamic = null;
+	var currentNeedTileExpand:Bool = false;
 	var cachedFloor:Dynamic;
 	var cachedTileGrid:TileGrid;
 	var cachedTilesVec:Dynamic;
@@ -852,7 +862,11 @@ class DisplayScaleManager {
 	}
 
 	function syncFadeSprite(starW:Int, starH:Int):Void {
-		var cls = Type.resolveClass("brain.sceneGraph.SceneGraphComponent");
+		if (!sceneGraphClsResolved) {
+			sceneGraphClsResolved = true;
+			cachedSceneGraphCls = Type.resolveClass("brain.sceneGraph.SceneGraphComponent");
+		}
+		var cls = cachedSceneGraphCls;
 		if (cls == null) {
 			return;
 		}
@@ -894,12 +908,19 @@ class DisplayScaleManager {
 		if (facade == null || facade.camera == null) {
 			return;
 		}
-		var eff:Dynamic = Reflect.field(facade.camera, "mLetterboxEffect");
+		var eff:Dynamic = @:privateAccess facade.camera.mLetterboxEffect;
 		if (eff == null) {
+			lastCutsceneEff = null;
 			lastCutsceneLb = null;
 			return;
 		}
-		var lbObj:DisplayObject = Std.downcast(Reflect.field(eff, "mRectSprite"), DisplayObject);
+		var lbObj:DisplayObject = null;
+		if (eff == lastCutsceneEff && lastCutsceneLb != null) {
+			lbObj = lastCutsceneLb;
+		} else {
+			lbObj = Std.downcast(Reflect.field(eff, "mRectSprite"), DisplayObject);
+			lastCutsceneEff = eff;
+		}
 		if (lbObj == null) {
 			lastCutsceneLb = null;
 			return;
@@ -1534,8 +1555,10 @@ class DisplayScaleManager {
 		}
 		if (sCachedCtx3D != ctx3d) {
 			sCachedCtx3D = ctx3d;
-			sCachedCtxState = Reflect.field(ctx3d, "__contextState");
-			sCachedState = Reflect.field(ctx3d, "__state");
+			sCachedCtxState = @:privateAccess ctx3d.__contextState;
+			sCachedState = @:privateAccess ctx3d.__state;
+			sCachedRttBase = null;
+			sCachedRttFbo = null;
 		}
 		var cs = sCachedCtxState;
 		var st = sCachedState;
@@ -1543,19 +1566,22 @@ class DisplayScaleManager {
 			return;
 		}
 		var rtt = painter.state.renderTarget;
-		var rttBase:Dynamic = rtt != null ? rtt.base : null;
-		var curFbo:Dynamic = Reflect.field(cs, "__currentGLFramebuffer");
+		var rttBase:TextureBase = rtt != null ? rtt.base : null;
+		var curFbo:Dynamic = @:privateAccess cs.__currentGLFramebuffer;
 		// OpenFL RectangleTexture.__getGLFramebuffer binds GL to the new texture without updating
 		// __contextState.renderToTexture, so __flushGLFramebuffer can skip gl.bindFramebuffer.
 		if (rttBase != null) {
-			var targetFbo:Dynamic = Reflect.field(rttBase, "__glFramebuffer");
-			if (Reflect.field(cs, "renderToTexture") == rttBase && curFbo != targetFbo) {
-				Reflect.setField(cs, "renderToTexture", null);
+			if (sCachedRttBase != rttBase || sCachedRttFbo == null) {
+				sCachedRttBase = rttBase;
+				sCachedRttFbo = @:privateAccess rttBase.__glFramebuffer;
+			}
+			if (cs.renderToTexture == rttBase && curFbo != sCachedRttFbo) {
+				cs.renderToTexture = null;
 			}
 		} else {
-			var primaryFbo:Dynamic = Reflect.field(st, "__primaryGLFramebuffer");
-			if (Reflect.field(cs, "renderToTexture") == null && curFbo != primaryFbo) {
-				Reflect.setField(cs, "__currentGLFramebuffer", null);
+			var primaryFbo:Dynamic = @:privateAccess st.__primaryGLFramebuffer;
+			if (cs.renderToTexture == null && curFbo != primaryFbo) {
+				@:privateAccess cs.__currentGLFramebuffer = null;
 			}
 		}
 	}
@@ -1953,12 +1979,17 @@ class DisplayScaleManager {
 
 		syncDungeonFov(inRun == 1);
 
-		// Expand TileGrid visibility in RunState for Extended View OR Dungeon FOV > 100% (including 16:9 Standard).
+		// Expand TileGrid visibility in RunState for Extended View OR Dungeon FOV > 100%,
+		// and keep layerRenderWorkManager active for FOV < 100% so attack/zoom tweens sync before render.
 		var needTileExpand = (inRun == 1 && (expandRun || currentDungeonFovPct > 100.5));
-		if (needTileExpand) {
+		var needFovSync = (inRun == 1 && Math.abs(currentDungeonFovPct - 100.0) > 0.1);
+		currentNeedTileExpand = needTileExpand;
+		if (!needTileExpand) {
+			clearExtraTiles();
+		}
+		if (needTileExpand || needFovSync) {
 			attachTileExpandTask();
 		} else {
-			clearExtraTiles();
 			detachTileExpandTask();
 		}
 		hudAnchor.sync(facade, inRun, currentNeedExpand, targetWorldOffX, targetWorldOffY, currentStarW,
@@ -2028,10 +2059,12 @@ class DisplayScaleManager {
 			syncCutsceneLetterbox(currentStarW, currentStarH);
 		}
 		syncRunStateVisuals(false);
-		syncDungeonFov(lastInRunState == 1);
-		if ((lastInRunState == 1 && (currentNeedExpand || Math.abs(currentHudScale - 1.0) > 0.001 || hasSafeInsets())) || hudAnchor.isAnchored()) {
-			hudAnchor.sync(facade, lastInRunState, currentNeedExpand, targetWorldOffX, targetWorldOffY, currentStarW,
-				currentHudScale, currentHudSpreadRatio, safeInsetLeft, safeInsetTop, safeInsetRight, safeInsetBottom);
+		if (tileExpandTask == null) {
+			syncDungeonFov(lastInRunState == 1);
+			if ((lastInRunState == 1 && (currentNeedExpand || Math.abs(currentHudScale - 1.0) > 0.001 || hasSafeInsets())) || hudAnchor.isAnchored()) {
+				hudAnchor.sync(facade, lastInRunState, currentNeedExpand, targetWorldOffX, targetWorldOffY, currentStarW,
+					currentHudScale, currentHudSpreadRatio, safeInsetLeft, safeInsetTop, safeInsetRight, safeInsetBottom);
+			}
 		}
 	}
 
@@ -2069,11 +2102,19 @@ class DisplayScaleManager {
 		attemptedFillerCells.clear();
 	}
 
+	static inline function packCellKey(col:Int, row:Int):Int {
+		return ((col + 32768) << 16) | ((row + 32768) & 0xFFFF);
+	}
+
+	static function noopTileInit(_:Tile):Void {}
+
 	inline function resetTileCache():Void {
 		clearOuterFillers();
 		cachedFloor = null;
 		cachedTileGrid = null;
 		cachedTilesVec = null;
+		cachedFillerId = null;
+		cachedFillerIdFloor = null;
 		cachedRawTileCount = -1;
 		nonNullTiles.resize(0);
 		lastTileVrX = Math.NaN;
@@ -2088,9 +2129,13 @@ class DisplayScaleManager {
 		if (tf == null || tf.mFillerTiles == null || tf.mFillerTiles.length == 0) {
 			return;
 		}
-		var fillerDef:Dynamic = tf.mFillerTiles[0];
-		var rawId:Dynamic = fillerDef != null ? Reflect.field(fillerDef, "id") : null;
-		var fillerId:String = rawId != null ? Std.string(rawId) : null;
+		if (cachedFillerIdFloor != floor) {
+			cachedFillerIdFloor = floor;
+			var fillerDef:Dynamic = tf.mFillerTiles[0];
+			var rawId:Dynamic = fillerDef != null ? Reflect.field(fillerDef, "id") : null;
+			cachedFillerId = rawId != null ? Std.string(rawId) : null;
+		}
+		var fillerId = cachedFillerId;
 		if (fillerId == null || fillerId.length == 0) {
 			return;
 		}
@@ -2108,10 +2153,9 @@ class DisplayScaleManager {
 			return;
 		}
 
-		var noopInit:Dynamic = function(_:Tile):Void {};
 		for (row in minRow...(maxRow + 1)) {
 			for (col in minCol...(maxCol + 1)) {
-				var key = col + "," + row;
+				var key = packCellKey(col, row);
 				if (attemptedFillerCells.exists(key)) {
 					continue;
 				}
@@ -2141,14 +2185,14 @@ class DisplayScaleManager {
 								nonNullTiles.push(t);
 							}
 						};
-						tf.buildTile(usage, addInGrid, noopInit, floor, true);
+						tf.buildTile(usage, addInGrid, noopTileInit, floor, true);
 					} else {
 						var addOuter:Dynamic = function(t:Tile):Void {
 							if (t == null) return;
 							outerFillerTiles.set(key, t);
 							outerFillerList.push(t);
 						};
-						tf.buildTile(usage, addOuter, noopInit, floor, true);
+						tf.buildTile(usage, addOuter, noopTileInit, floor, true);
 					}
 				} catch (e:Dynamic) {
 					if (logFn != null) {
@@ -2180,6 +2224,9 @@ class DisplayScaleManager {
 				currentHudScale, currentHudSpreadRatio, safeInsetLeft, safeInsetTop, safeInsetRight, safeInsetBottom);
 		}
 		syncDungeonFov(lastInRunState == 1);
+		if (!currentNeedTileExpand) {
+			return;
+		}
 		var vr:Rectangle = null;
 		try {
 			vr = facade.camera.visibleRectangle;
@@ -2537,6 +2584,7 @@ class DisplayScaleManager {
 		syncFadeSprite(1920, 1080);
 		syncCutsceneLetterbox(1920, 1080);
 		lastFadeSprite = null;
+		lastCutsceneEff = null;
 		lastCutsceneLb = null;
 
 		if (orientationListenerAttached) {
@@ -2647,6 +2695,8 @@ class DisplayScaleManager {
 		sCachedCtx3D = null;
 		sCachedCtxState = null;
 		sCachedState = null;
+		sCachedRttBase = null;
+		sCachedRttFbo = null;
 		cachedStarling = null;
 		cachedStage3D = null;
 		facade = null;

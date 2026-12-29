@@ -40,9 +40,17 @@ typedef MonitorProfile = {
 	var filter_sharpness:Float;
 }
 
+typedef DesktopDisplayInfo = {
+	var width:Int;
+	var height:Int;
+	var refreshRate:Int;
+	var pixelFormat:Dynamic;
+}
+
 class SettingsManager {
 	static inline final GAME_MODE_SETTING_ID = "mods.display_tweaks.display_mode";
 	static inline final GAME_MONITOR_ID = "mods.display_tweaks.monitor";
+	static inline final PROFILE_SAVE_DEBOUNCE_MS:Int = 300;
 	static inline final GAME_REFRESH_RATE_ID = "mods.display_tweaks.refresh_rate";
 	static inline final GAME_ASPECT_RATIO_ID = "mods.display_tweaks.aspect_ratio";
 	static inline final GAME_RES_SETTING_ID = "mods.display_tweaks.resolution";
@@ -171,9 +179,11 @@ class SettingsManager {
 	];
 
 	public var isMobile(default, null):Bool = false;
+	public var exclusiveModeLocked:Bool = false;
 
 	var context:Context;
-	var onScheduleApply:Bool->Void;
+	var onScheduleApply:Bool->Bool->Void;
+	var desktopInfoByDisplayId:Map<Int, DesktopDisplayInfo> = new Map();
 
 	var displayModeChoice:Choice;
 	var monitorChoice:Choice;
@@ -238,8 +248,10 @@ class SettingsManager {
 	var activeMonitorId:String = "auto";
 	var applyingMonitorProfile:Bool = false;
 	var suppressProfileSave:Bool = false;
+	var profileSavePending:Bool = false;
+	var profileSaveDeadlineMs:Int = 0;
 
-	public function new(context:Context, onScheduleApply:Bool->Void) {
+	public function new(context:Context, onScheduleApply:Bool->Bool->Void) {
 		this.context = context;
 		this.onScheduleApply = onScheduleApply;
 		var sysName = Sys.systemName();
@@ -265,6 +277,7 @@ class SettingsManager {
 			}
 		}
 
+		recordConnectedDesktopModes(true);
 		registerConnectedDisplayResolutions();
 		collectDeclaredRefreshRates();
 		var startDisp = getStartupDisplay();
@@ -294,7 +307,65 @@ class SettingsManager {
 		return System.getDisplay(0);
 	}
 
+	function cacheDesktopInfo(disp:Null<Display>, forceOverwrite:Bool):Void {
+		if (disp == null) {
+			return;
+		}
+		var id = disp.id;
+		if (!forceOverwrite && desktopInfoByDisplayId.exists(id)) {
+			return;
+		}
+		var w = 0;
+		var h = 0;
+		var hz = 0;
+		var fmt:Dynamic = null;
+		if (disp.currentMode != null && disp.currentMode.width > 0 && disp.currentMode.height > 0) {
+			w = disp.currentMode.width;
+			h = disp.currentMode.height;
+			hz = disp.currentMode.refreshRate > 0 ? disp.currentMode.refreshRate : 0;
+			fmt = disp.currentMode.pixelFormat;
+		} else if (disp.bounds != null && disp.bounds.width > 0 && disp.bounds.height > 0) {
+			w = Std.int(disp.bounds.width);
+			h = Std.int(disp.bounds.height);
+		}
+		if (w > 0 && h > 0) {
+			desktopInfoByDisplayId.set(id, {
+				width: w,
+				height: h,
+				refreshRate: hz,
+				pixelFormat: fmt
+			});
+		}
+	}
+
+	function recordConnectedDesktopModes(forceOverwrite:Bool):Void {
+		if (isMobile) {
+			return;
+		}
+		var count = probeDisplayCount();
+		for (i in 0...count) {
+			cacheDesktopInfo(System.getDisplay(i), forceOverwrite);
+		}
+		cacheDesktopInfo(getStartupDisplay(), forceOverwrite);
+	}
+
+	public function getDesktopInfo(disp:Null<Display>):Null<DesktopDisplayInfo> {
+		if (disp == null) {
+			return null;
+		}
+		if (!exclusiveModeLocked && disp.currentMode != null && disp.currentMode.width > 0 && disp.currentMode.height > 0) {
+			cacheDesktopInfo(disp, true);
+		} else if (!desktopInfoByDisplayId.exists(disp.id)) {
+			cacheDesktopInfo(disp, true);
+		}
+		return desktopInfoByDisplayId.get(disp.id);
+	}
+
 	function getDisplayNativeSize(disp:Null<Display>):{w:Int, h:Int} {
+		var info = getDesktopInfo(disp);
+		if (info != null && info.width > 0 && info.height > 0) {
+			return {w: info.width, h: info.height};
+		}
 		if (disp != null) {
 			if (disp.currentMode != null && disp.currentMode.width > 0 && disp.currentMode.height > 0) {
 				return {w: disp.currentMode.width, h: disp.currentMode.height};
@@ -471,7 +542,7 @@ class SettingsManager {
 			allRefreshChoices.push({value: Std.string(hz), label: hz + " Hz"});
 		}
 		refreshRateChoice = context.settings.choice("refresh_rate", "Refresh Rate",
-			"Fullscreen refresh rate (Auto keeps desktop mode).", allRefreshChoices, "auto");
+			"Fullscreen refresh rate (Auto or monitor's current Hz keeps desktop mode).", allRefreshChoices, "auto");
 
 		var aspectChoices:Array<Dynamic> = [];
 		for (ar in ASPECT_RATIOS) {
@@ -566,9 +637,10 @@ class SettingsManager {
 				return;
 			}
 			refreshCachedMetrics();
-			triggerApply(displayModeChoice.value == "fullscreen");
+			var isFs = displayModeChoice.value == "fullscreen";
+			triggerApply(isFs, isFs);
 			scheduleChoiceValueFit();
-			saveCurrentMonitorProfile();
+			saveCurrentMonitorProfile(null, true);
 		});
 
 		aspectRatioChoice.onChange(function(newRatio) {
@@ -620,7 +692,7 @@ class SettingsManager {
 			}
 			cachedDungeonFovPct = Math.max(50.0, Math.min(150.0, val));
 			triggerApply(false);
-			saveCurrentMonitorProfile();
+			saveCurrentMonitorProfile(null, true);
 		});
 
 		hudScaleSlider.onChange(function(val) {
@@ -629,7 +701,7 @@ class SettingsManager {
 			}
 			cachedHudScale = Math.max(0.75, Math.min(1.25, val / 100.0));
 			triggerApply(false);
-			saveCurrentMonitorProfile();
+			saveCurrentMonitorProfile(null, true);
 		});
 
 		hudUltrawideChoice.onChange(function(_) {
@@ -651,7 +723,7 @@ class SettingsManager {
 			if (cachedUpscalerMode != "fsr1" || cachedFilterPreset == "custom") {
 				triggerApply(false);
 			}
-			saveCurrentMonitorProfile();
+			saveCurrentMonitorProfile(null, true);
 		});
 
 		upscalerChoice.onChange(function(_) {
@@ -684,7 +756,7 @@ class SettingsManager {
 			}
 			cachedFilterSharpness = Math.max(0.0, Math.min(100.0, val));
 			triggerApply(false);
-			saveCurrentMonitorProfile();
+			saveCurrentMonitorProfile(null, true);
 		});
 	}
 
@@ -814,7 +886,45 @@ class SettingsManager {
 		}
 	}
 
+	function cancelPendingProfileSave():Void {
+		if (!profileSavePending) {
+			return;
+		}
+		profileSavePending = false;
+		if (facade != null && facade.stageRef != null) {
+			facade.stageRef.removeEventListener(Event.ENTER_FRAME, onDeferredProfileSave);
+		}
+	}
+
+	function scheduleSaveMonitorProfiles():Void {
+		if (facade == null || facade.stageRef == null) {
+			saveMonitorProfiles();
+			return;
+		}
+		profileSaveDeadlineMs = Lib.getTimer() + PROFILE_SAVE_DEBOUNCE_MS;
+		if (!profileSavePending) {
+			profileSavePending = true;
+			facade.stageRef.addEventListener(Event.ENTER_FRAME, onDeferredProfileSave, false, -50);
+		}
+	}
+
+	function onDeferredProfileSave(_:Event):Void {
+		if (Lib.getTimer() < profileSaveDeadlineMs) {
+			return;
+		}
+		flushPendingProfileSave();
+	}
+
+	function flushPendingProfileSave():Void {
+		if (!profileSavePending) {
+			return;
+		}
+		cancelPendingProfileSave();
+		saveMonitorProfiles();
+	}
+
 	function saveMonitorProfiles():Void {
+		cancelPendingProfileSave();
 		if (context == null) {
 			return;
 		}
@@ -861,7 +971,7 @@ class SettingsManager {
 		};
 	}
 
-	function saveCurrentMonitorProfile(?monitorKey:String):Void {
+	function saveCurrentMonitorProfile(?monitorKey:String, debounced:Bool = false):Void {
 		if (suppressProfileSave || applyingMonitorProfile || !readyInitialized) {
 			return;
 		}
@@ -870,7 +980,11 @@ class SettingsManager {
 			key = "auto";
 		}
 		monitorProfiles.set(key, captureCurrentProfile());
-		saveMonitorProfiles();
+		if (debounced) {
+			scheduleSaveMonitorProfiles();
+		} else {
+			saveMonitorProfiles();
+		}
 	}
 
 	function applyMonitorProfile(profile:MonitorProfile):Void {
@@ -1015,7 +1129,6 @@ class SettingsManager {
 				refreshCachedMetrics();
 				if (!isMobile) {
 					updateRefreshRateChoices();
-					refreshCachedMetrics();
 				}
 				syncFilterVisibility();
 				saveMonitorProfiles();
@@ -1028,7 +1141,6 @@ class SettingsManager {
 				refreshCachedMetrics();
 				if (!isMobile) {
 					updateRefreshRateChoices();
-					refreshCachedMetrics();
 				}
 				syncFilterVisibility();
 				monitorProfiles.set(newMon, captureCurrentProfile());
@@ -1107,6 +1219,7 @@ class SettingsManager {
 	}
 
 	public function dispose():Void {
+		flushPendingProfileSave();
 		detachDisplayListeners();
 		restoreFilterCategories();
 		restoreResetHooks();
@@ -1578,37 +1691,29 @@ class SettingsManager {
 		Display.onMove.remove(onDisplayMoved);
 	}
 
-	function onDisplayConnected(_:Display):Void {
+	function handleDisplayTopologyChange():Void {
+		if (!exclusiveModeLocked) {
+			recordConnectedDesktopModes(true);
+		}
 		var prev = monitorChoice.value;
 		updateMonitorChoices();
 		refreshCachedMetrics();
 		updateRefreshRateChoices();
-		refreshCachedMetrics();
 		if (readyInitialized && monitorChoice.value == prev) {
 			triggerApply(true);
 		}
+	}
+
+	function onDisplayConnected(_:Display):Void {
+		handleDisplayTopologyChange();
 	}
 
 	function onDisplayDisconnected(_:Int):Void {
-		var prev = monitorChoice.value;
-		updateMonitorChoices();
-		refreshCachedMetrics();
-		updateRefreshRateChoices();
-		refreshCachedMetrics();
-		if (readyInitialized && monitorChoice.value == prev) {
-			triggerApply(true);
-		}
+		handleDisplayTopologyChange();
 	}
 
 	function onDisplayMoved(_:Int):Void {
-		var prev = monitorChoice.value;
-		updateMonitorChoices();
-		refreshCachedMetrics();
-		updateRefreshRateChoices();
-		refreshCachedMetrics();
-		if (readyInitialized && monitorChoice.value == prev) {
-			triggerApply(true);
-		}
+		handleDisplayTopologyChange();
 	}
 
 	static function probeDisplayCount():Int {
@@ -1698,6 +1803,8 @@ class SettingsManager {
 				}
 			}
 		}
+		cachedRefreshRate = (refreshRateChoice != null && declaredRefreshValues.exists(refreshRateChoice.value))
+			? refreshRateChoice.value : "auto";
 	}
 
 	function setSettingVisible(catalog:Dynamic, id:String, visible:Bool):Bool {
@@ -1772,7 +1879,6 @@ class SettingsManager {
 		refreshCachedMetrics();
 		if (!isMobile) {
 			updateRefreshRateChoices();
-			refreshCachedMetrics();
 		}
 		syncFilterVisibility();
 	}
@@ -1791,7 +1897,6 @@ class SettingsManager {
 		refreshCachedMetrics();
 		if (!isMobile) {
 			updateRefreshRateChoices();
-			refreshCachedMetrics();
 		}
 		syncFilterVisibility();
 		// Always reconfigure window if in Windowed (or Fullscreen with explicit Hz), and always refresh viewport/backbuffer.
@@ -1947,9 +2052,9 @@ class SettingsManager {
 		cachedFilterSharpness = filterSharpnessSlider != null ? Math.max(0.0, Math.min(100.0, filterSharpnessSlider.value)) : 80.0;
 	}
 
-	inline function triggerApply(reconfigureWindow:Bool):Void {
+	inline function triggerApply(reconfigureWindow:Bool, debounceRefresh:Bool = false):Void {
 		if (readyInitialized && onScheduleApply != null) {
-			onScheduleApply(reconfigureWindow);
+			onScheduleApply(reconfigureWindow, debounceRefresh);
 		}
 	}
 

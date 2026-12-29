@@ -153,6 +153,7 @@ class HudAnchorManager {
 
 	var flashDestCaptured:Bool = false;
 	var flashBaseDests:Array<Vector3D> = [];
+	var flashAppliedDests:Array<Null<Vector3D>> = [];
 	var flashDestMeta:Array<DestAnchor> = [];
 
 	// Non-HUD dungeon overlays (scalingRoot root fields, layer 105 popups, layer 50 alerts).
@@ -953,24 +954,27 @@ class HudAnchorManager {
 		if (!flashDestCaptured && curDests[0] != null) {
 			flashDestCaptured = true;
 			flashBaseDests = [];
+			flashAppliedDests = [];
 			flashDestMeta = [];
 			for (d in curDests) {
 				if (d != null) {
 					flashBaseDests.push(new Vector3D(d.x, d.y, d.z));
+					flashAppliedDests.push(new Vector3D(d.x, d.y, d.z));
 					flashDestMeta.push(computeDestAnchor(d.x, d.y, hudType));
 				} else {
 					flashBaseDests.push(null);
+					flashAppliedDests.push(null);
 					flashDestMeta.push(null);
 				}
 			}
 		}
-		if (flashDestCaptured && flashBaseDests.length == 6 && flashDestMeta.length == 6) {
+		if (flashDestCaptured && flashBaseDests.length == 6 && flashAppliedDests.length == 6 && flashDestMeta.length == 6) {
 			@:privateAccess uHud.mTeamLootDestination = flashBaseDests[0];
-			@:privateAccess uHud.mProfileDestination = transformedDest(flashBaseDests[1], flashDestMeta[1], shiftLeftX, shiftRightX, shiftTopY, shiftBottomY, scale, dockScale);
-			@:privateAccess uHud.mCoinsDestination = transformedDest(flashBaseDests[2], flashDestMeta[2], shiftLeftX, shiftRightX, shiftTopY, shiftBottomY, scale, dockScale);
-			@:privateAccess uHud.mCashDestination = transformedDest(flashBaseDests[3], flashDestMeta[3], shiftLeftX, shiftRightX, shiftTopY, shiftBottomY, scale, dockScale);
-			@:privateAccess uHud.mExpDestination = transformedDest(flashBaseDests[4], flashDestMeta[4], shiftLeftX, shiftRightX, shiftTopY, shiftBottomY, scale, dockScale);
-			@:privateAccess uHud.mCrowdDestination = transformedDest(flashBaseDests[5], flashDestMeta[5], shiftLeftX, shiftRightX, shiftTopY, shiftBottomY, scale, dockScale);
+			@:privateAccess uHud.mProfileDestination = updateDest(flashAppliedDests[1], flashBaseDests[1], flashDestMeta[1], shiftLeftX, shiftRightX, shiftTopY, shiftBottomY, scale, dockScale);
+			@:privateAccess uHud.mCoinsDestination = updateDest(flashAppliedDests[2], flashBaseDests[2], flashDestMeta[2], shiftLeftX, shiftRightX, shiftTopY, shiftBottomY, scale, dockScale);
+			@:privateAccess uHud.mCashDestination = updateDest(flashAppliedDests[3], flashBaseDests[3], flashDestMeta[3], shiftLeftX, shiftRightX, shiftTopY, shiftBottomY, scale, dockScale);
+			@:privateAccess uHud.mExpDestination = updateDest(flashAppliedDests[4], flashBaseDests[4], flashDestMeta[4], shiftLeftX, shiftRightX, shiftTopY, shiftBottomY, scale, dockScale);
+			@:privateAccess uHud.mCrowdDestination = updateDest(flashAppliedDests[5], flashBaseDests[5], flashDestMeta[5], shiftLeftX, shiftRightX, shiftTopY, shiftBottomY, scale, dockScale);
 		}
 		var offMgr:Dynamic = Reflect.field(uHud, "mOffScreenPlayerManager");
 		if (offMgr != null) {
@@ -1000,7 +1004,8 @@ class HudAnchorManager {
 		// 1. Root text fields directly on facade.scalingRoot (added via Facade.addRootDisplayObject).
 		var scalingRoot:Null<FlashContainer> = facade.scalingRoot;
 		if (scalingRoot != null) {
-			var foundSession = scalingRoot.getChildByName("SessionIdTextField");
+			var foundSession = (trackedSessionId != null && trackedSessionId.parent == scalingRoot)
+				? trackedSessionId : scalingRoot.getChildByName("SessionIdTextField");
 			if (foundSession != null) {
 				trackedSessionId = foundSession;
 				var sx = fullLeftX;
@@ -1011,7 +1016,8 @@ class HudAnchorManager {
 				trackedSessionId = null;
 			}
 
-			var foundFps = scalingRoot.getChildByName("FpsDebugTextField");
+			var foundFps = (trackedFpsField != null && trackedFpsField.parent == scalingRoot)
+				? trackedFpsField : scalingRoot.getChildByName("FpsDebugTextField");
 			if (foundFps != null) {
 				trackedFpsField = foundFps;
 				var fx = fullLeftX;
@@ -1022,7 +1028,8 @@ class HudAnchorManager {
 				trackedFpsField = null;
 			}
 
-			var foundReconnect = scalingRoot.getChildByName("ReconnectingIndicator");
+			var foundReconnect = (trackedReconnectField != null && trackedReconnectField.parent == scalingRoot)
+				? trackedReconnectField : scalingRoot.getChildByName("ReconnectingIndicator");
 			if (foundReconnect != null) {
 				trackedReconnectField = foundReconnect;
 				var ry = 40.0 + shiftTopY;
@@ -1247,16 +1254,17 @@ class HudAnchorManager {
 		overlaysAnchored = false;
 	}
 
-	static inline function transformedDest(base:Null<Vector3D>, meta:Null<DestAnchor>,
+	static inline function updateDest(dst:Null<Vector3D>, base:Null<Vector3D>, meta:Null<DestAnchor>,
 			shiftLeftX:Float, shiftRightX:Float, shiftTopY:Float, shiftBottomY:Float,
 			scale:Float, dockScale:Float):Null<Vector3D> {
-		if (base == null || meta == null) {
+		if (dst == null || base == null || meta == null) {
 			return null;
 		}
 		var s = meta.useDockScale ? dockScale : scale;
 		var tx = meta.pivotX + shiftXFor(meta.dirX, shiftLeftX, shiftRightX) + (meta.baseX - meta.pivotX) * s;
 		var ty = meta.pivotY + shiftYFor(meta.dirY, shiftTopY, shiftBottomY) + (meta.baseY - meta.pivotY) * s;
-		return new Vector3D(tx, ty, base.z);
+		dst.setTo(tx, ty, base.z);
+		return dst;
 	}
 
 	function resetStarlingState():Void {
@@ -1445,6 +1453,7 @@ class HudAnchorManager {
 		trackedFlashStacks = null;
 		flashDestCaptured = false;
 		flashBaseDests = [];
+		flashAppliedDests = [];
 		flashDestMeta = [];
 	}
 
