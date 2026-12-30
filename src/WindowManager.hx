@@ -58,10 +58,6 @@ class WindowManager {
 		this.logFn = logFn;
 		useFullscreenForBorderless = Sys.systemName() == "Linux";
 
-		if (settings != null && settings.isMobile) {
-			return;
-		}
-
 		var win = stage != null ? stage.window : null;
 		if (win != null) {
 			initialFullscreen = win.fullscreen || stage.displayState != StageDisplayState.NORMAL;
@@ -381,7 +377,7 @@ class WindowManager {
 	}
 
 	public function applyWindowMode(mode:String, targetW:Int, targetH:Int, force:Bool = false):Void {
-		if (settings == null || settings.isMobile || stage == null) {
+		if (settings == null || stage == null) {
 			return;
 		}
 		var win:Window = stage.window;

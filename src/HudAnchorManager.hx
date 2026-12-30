@@ -258,22 +258,17 @@ class HudAnchorManager {
 	}
 
 	public function sync(facade:Null<DBFacade>, inRun:Int, expandActive:Bool, worldOffX:Float, worldOffY:Float,
-			starW:Int, hudScale:Float, spreadRatio:Float,
-			safeLeft:Float = 0.0, safeTop:Float = 0.0, safeRight:Float = 0.0, safeBottom:Float = 0.0):Void {
+			starW:Int, hudScale:Float, spreadRatio:Float):Void {
 		var offY = (inRun == 1 && expandActive && worldOffY > 0.5) ? worldOffY : 0.0;
 		var fullOffX = (inRun == 1 && expandActive && worldOffX > 0.5) ? worldOffX : 0.0;
 		var clampedSpread = Math.max(0.0, Math.min(1.0, spreadRatio));
 		var anchorOffX = fullOffX * clampedSpread;
-		var sL = inRun == 1 ? Math.max(0.0, safeLeft) : 0.0;
-		var sT = inRun == 1 ? Math.max(0.0, safeTop) : 0.0;
-		var sR = inRun == 1 ? Math.max(0.0, safeRight) : 0.0;
-		var sB = inRun == 1 ? Math.max(0.0, safeBottom) : 0.0;
-		var fullLeftX = -fullOffX + sL;
-		var fullRightX = fullOffX - sR;
-		var shiftLeftX = Math.max(-anchorOffX, fullLeftX);
-		var shiftRightX = Math.min(anchorOffX, fullRightX);
-		var shiftTopY = -offY + sT;
-		var shiftBottomY = offY - sB;
+		var fullLeftX = -fullOffX;
+		var fullRightX = fullOffX;
+		var shiftLeftX = -anchorOffX;
+		var shiftRightX = anchorOffX;
+		var shiftTopY = -offY;
+		var shiftBottomY = offY;
 		var scale = inRun == 1 ? Math.max(0.75, Math.min(1.25, hudScale)) : 1.0;
 
 		if (facade == null) {

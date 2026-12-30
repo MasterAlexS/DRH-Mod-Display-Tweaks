@@ -178,7 +178,6 @@ class SettingsManager {
 		{value: "2160x2160", label: "2160x2160", width: 2160, height: 2160, aspectId: "1:1"}
 	];
 
-	public var isMobile(default, null):Bool = false;
 	public var exclusiveModeLocked:Bool = false;
 
 	var context:Context;
@@ -254,8 +253,6 @@ class SettingsManager {
 	public function new(context:Context, onScheduleApply:Bool->Bool->Void) {
 		this.context = context;
 		this.onScheduleApply = onScheduleApply;
-		var sysName = Sys.systemName();
-		isMobile = (sysName == "Android" || sysName == "iOS");
 
 		resByValue = new Map<String, ResolutionEntry>();
 		resByAspect = new Map<String, Array<ResolutionEntry>>();
@@ -339,9 +336,6 @@ class SettingsManager {
 	}
 
 	function recordConnectedDesktopModes(forceOverwrite:Bool):Void {
-		if (isMobile) {
-			return;
-		}
 		var count = probeDisplayCount();
 		for (i in 0...count) {
 			cacheDesktopInfo(System.getDisplay(i), forceOverwrite);
@@ -436,7 +430,7 @@ class SettingsManager {
 		}
 		var sz = getDisplayNativeSize(disp);
 		ensureResolutionEntry(sz.w, sz.h, true);
-		if (!isMobile && disp.supportedModes != null) {
+		if (disp.supportedModes != null) {
 			for (m in disp.supportedModes) {
 				if (m != null && m.width >= 320 && m.height >= 240 && m.width >= m.height) {
 					ensureResolutionEntry(m.width, m.height, true);
@@ -465,13 +459,11 @@ class SettingsManager {
 
 	function collectDeclaredRefreshRates():Void {
 		var seen:Map<Int, Bool> = new Map();
-		if (!isMobile) {
-			var count = probeDisplayCount();
-			for (i in 0...count) {
-				recordDisplayRefreshRates(System.getDisplay(i), seen);
-			}
-			recordDisplayRefreshRates(getStartupDisplay(), seen);
+		var count = probeDisplayCount();
+		for (i in 0...count) {
+			recordDisplayRefreshRates(System.getDisplay(i), seen);
 		}
+		recordDisplayRefreshRates(getStartupDisplay(), seen);
 		declaredRefreshRates = [for (hz in seen.keys()) hz];
 		declaredRefreshRates.sort(function(a:Int, b:Int):Int return a - b);
 		declaredRefreshValues.set("auto", true);
@@ -1127,9 +1119,7 @@ class SettingsManager {
 				applyMonitorProfile(saved);
 				updateResolutionChoices(aspectRatioChoice.value, false);
 				refreshCachedMetrics();
-				if (!isMobile) {
-					updateRefreshRateChoices();
-				}
+				updateRefreshRateChoices();
 				syncFilterVisibility();
 				saveMonitorProfiles();
 				if (findOpenSettingsPopup() != null) {
@@ -1139,9 +1129,7 @@ class SettingsManager {
 				detectAndApplyMonitorDefaults(newMon);
 				updateResolutionChoices(aspectRatioChoice.value, false);
 				refreshCachedMetrics();
-				if (!isMobile) {
-					updateRefreshRateChoices();
-				}
+				updateRefreshRateChoices();
 				syncFilterVisibility();
 				monitorProfiles.set(newMon, captureCurrentProfile());
 				saveMonitorProfiles();
@@ -1189,9 +1177,7 @@ class SettingsManager {
 		markDefaultDisplayModeDerived();
 		loadMonitorProfiles();
 		var startupMonitorId = monitorChoice.value;
-		if (!isMobile) {
-			updateMonitorChoices();
-		}
+		updateMonitorChoices();
 		activeMonitorId = monitorChoice.value;
 		if (monitorChoice.value != startupMonitorId && monitorProfiles.exists(activeMonitorId)) {
 			applyMonitorProfile(monitorProfiles.get(activeMonitorId));
@@ -1201,9 +1187,7 @@ class SettingsManager {
 		}
 		refreshCachedMetrics();
 		updateResolutionChoices(ratio, false);
-		if (!isMobile) {
-			updateRefreshRateChoices();
-		}
+		updateRefreshRateChoices();
 		if (currentEntry != null) {
 			lastResByAspect.set(ratio, currentRes);
 		}
@@ -1213,9 +1197,7 @@ class SettingsManager {
 		saveMonitorProfiles();
 		readyInitialized = true;
 		attachPopupLayerListener();
-		if (!isMobile) {
-			attachDisplayListeners();
-		}
+		attachDisplayListeners();
 	}
 
 	public function dispose():Void {
@@ -1365,10 +1347,8 @@ class SettingsManager {
 				updateResolutionChoices(aspectRatioChoice.value, false);
 				lastResByAspect.set(aspectRatioChoice.value, resolutionChoice.value);
 				refreshCachedMetrics();
-				if (!isMobile) {
-					updateRefreshRateChoices();
-					refreshCachedMetrics();
-				}
+				updateRefreshRateChoices();
+				refreshCachedMetrics();
 				syncFilterVisibility();
 				saveCurrentMonitorProfile(activeMonitorId);
 				triggerApply(true);
@@ -1856,13 +1836,13 @@ class SettingsManager {
 		var catalog = facade.settingsModel.catalog;
 		var visChanged = false;
 
-		var showDesktop = !isMobile;
 		var isFullscreen = displayModeChoice != null && displayModeChoice.value == "fullscreen";
-		if (setSettingVisible(catalog, GAME_MODE_SETTING_ID, showDesktop)) visChanged = true;
-		if (setSettingVisible(catalog, GAME_MONITOR_ID, showDesktop)) visChanged = true;
-		if (setSettingVisible(catalog, GAME_REFRESH_RATE_ID, showDesktop && isFullscreen)) visChanged = true;
-		if (setSettingVisible(catalog, GAME_ASPECT_RATIO_ID, showDesktop)) visChanged = true;
-		if (setSettingVisible(catalog, GAME_RES_SETTING_ID, showDesktop)) visChanged = true;
+		if (setSettingVisible(catalog, GAME_MODE_SETTING_ID, true)) visChanged = true;
+		if (setSettingVisible(catalog, GAME_MONITOR_ID, true)) visChanged = true;
+		if (setSettingVisible(catalog, GAME_REFRESH_RATE_ID, isFullscreen)) visChanged = true;
+		if (setSettingVisible(catalog, GAME_ASPECT_RATIO_ID, true)) visChanged = true;
+		if (setSettingVisible(catalog, GAME_RES_SETTING_ID, true)) visChanged = true;
+		if (setSettingVisible(catalog, GAME_DUNGEON_FOV_ID, !isCinematic3dActive())) visChanged = true;
 
 		var isStandard = viewOptionChoice != null && viewOptionChoice.value == "standard";
 		if (setSettingVisible(catalog, GAME_SIDE_ART_ID, isStandard)) visChanged = true;
@@ -1901,9 +1881,7 @@ class SettingsManager {
 		}
 		updateResolutionChoices(newRatio, true);
 		refreshCachedMetrics();
-		if (!isMobile) {
-			updateRefreshRateChoices();
-		}
+		updateRefreshRateChoices();
 		syncFilterVisibility();
 	}
 
@@ -1919,9 +1897,7 @@ class SettingsManager {
 			}
 		}
 		refreshCachedMetrics();
-		if (!isMobile) {
-			updateRefreshRateChoices();
-		}
+		updateRefreshRateChoices();
 		syncFilterVisibility();
 		// Always reconfigure window if in Windowed (or Fullscreen with explicit Hz), and always refresh viewport/backbuffer.
 		var mode = displayModeChoice.value;
@@ -2126,6 +2102,10 @@ class SettingsManager {
 
 	public inline function getKeepSideArt():Bool {
 		return cachedKeepSideArt;
+	}
+
+	public inline function isCinematic3dActive():Bool {
+		return context != null && context.isActive("cinematic_3d_view");
 	}
 
 	public inline function getDungeonFov():Float {

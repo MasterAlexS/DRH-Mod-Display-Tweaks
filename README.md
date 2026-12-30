@@ -1,9 +1,9 @@
 # Display Tweaks
 
-A mod for [Dungeon Rampage Haxe](https://github.com/Tutez64/Dungeon-Rampage-Haxe) that adds display modes, refresh rate selection, multi-monitor support with per-monitor profiles, aspect ratio framing, global custom resolutions, Extended View / Adaptive FOV, Dungeon FOV (`50%` – `150%`), HUD scaling & ultrawide anchoring, generic mobile support (Android & iOS), and world-only Render Scale with AMD FSR 1.0 and 9-tap FidelityFX CAS.
+A mod for [Dungeon Rampage Haxe](https://github.com/Tutez64/Dungeon-Rampage-Haxe) that adds display modes, refresh rate selection, multi-monitor support with per-monitor profiles, aspect ratio framing, global custom resolutions, Extended View / Adaptive FOV, Dungeon FOV (`50%` – `150%`), HUD scaling & ultrawide anchoring, and world-only Render Scale with AMD FSR 1.0 and 9-tap FidelityFX CAS.
 
 <!-- drh:show -->
-Adds display mode, refresh rate, per-monitor profile, aspect ratio, global resolution, Extended View & Dungeon FOV, HUD scaling/anchoring, mobile adaptation, and world-only Stage3D scaling & upscaling options inside **Settings -> MODS** (`Display Tweaks`).
+Adds display mode, refresh rate, per-monitor profile, aspect ratio, global resolution, Extended View & Dungeon FOV, HUD scaling/anchoring, and world-only Stage3D scaling & upscaling options inside **Settings -> MODS** (`Display Tweaks`).
 
 ## Features
 
@@ -19,7 +19,6 @@ Adds display mode, refresh rate, per-monitor profile, aspect ratio, global resol
 - **Dungeon FOV (`50%` – `150%`)**: Non-destructively zooms the dungeon camera (independent of the game's Camera Zoom flag, keeps attack/ultimate zoom animations, expands tiles/culling above `100%`, resets outside dungeons).
 - **HUD Scale (`75%` – `125%`)**: Uniformly scales the dungeon HUD (**Original** & **Condensed**, live switches) keeping hitboxes, tooltips, masking, and coin/XP pickup flights aligned.
 - **Ultrawide HUD**: Horizontal placement in ultrawide Extended View (**16:9 Center**, **Safe (50%)**, **Wide (75%)**, **Full Edges**).
-- **Mobile (Android & iOS)**: Hides desktop-only options, bypasses desktop window calls, respects `Display.safeArea` cutouts, cooperates with dynamic mobile layouts, and falls back to passthrough if an upscaler shader fails.
 - **Render Scale (`10%` – `200%`)**: Scales world rendering independently while keeping HUD/UI sharp (hidden when an **AMD FSR 1.0** preset controls scale).
 - **Upscaler & Sharpness (`0%` – `100%`)**:
   - **Off** — Hardware scaling via **Render Scale**.
