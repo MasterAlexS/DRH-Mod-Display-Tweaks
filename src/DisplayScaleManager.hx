@@ -191,6 +191,8 @@ class DisplayScaleManager {
 	var textNormalizeScheduled:Bool = false;
 	var textAddedHooked:Bool = false;
 	var hookedScalingRoot:DisplayObjectContainer = null;
+	var pendingTextNodes:Array<DisplayObject> = [];
+	var pendingFullTextNormalize:Bool = false;
 
 	// Adaptive fallback hooks (active only if _nativeOverlay isolation wasn't applied) + RunState sync.
 	var adaptiveFallbackActive:Bool = false;
@@ -499,9 +501,10 @@ class DisplayScaleManager {
 		}
 		@:privateAccess facade.mViewScale = Math.min(rootScaleX, rootScaleY);
 		syncPopupCurtain(starW, starH);
-		ensureTextOffsetHook();
-		if (Math.abs(rootScaleX - 1.0) > 0.001 || Math.abs(rootScaleY - 1.0) > 0.001) {
-			scheduleTextNormalize();
+		var rootScaled = Math.abs(rootScaleX - 1.0) > 0.001 || Math.abs(rootScaleY - 1.0) > 0.001;
+		ensureTextOffsetHook(rootScaled);
+		if (rootScaled) {
+			scheduleTextNormalize(true);
 		}
 		syncFadeSprite(starW, starH);
 		syncCutsceneLetterbox(starW, starH);
@@ -2459,7 +2462,17 @@ class DisplayScaleManager {
 		}
 	}
 
-	function ensureTextOffsetHook():Void {
+	function ensureTextOffsetHook(active:Bool):Void {
+		if (!active) {
+			if (hookedScalingRoot != null && textAddedHooked) {
+				hookedScalingRoot.removeEventListener(Event.ADDED, onScalingRootAdded);
+			}
+			hookedScalingRoot = null;
+			textAddedHooked = false;
+			pendingTextNodes.resize(0);
+			pendingFullTextNormalize = false;
+			return;
+		}
 		var root:DisplayObjectContainer = (facade != null) ? facade.scalingRoot : null;
 		if (hookedScalingRoot == root && textAddedHooked) {
 			return;
@@ -2475,13 +2488,27 @@ class DisplayScaleManager {
 		}
 	}
 
-	function onScalingRootAdded(_:Event):Void {
-		if (Math.abs(targetRootScaleX - 1.0) > 0.001 || Math.abs(targetRootScaleY - 1.0) > 0.001) {
-			scheduleTextNormalize();
+	function onScalingRootAdded(ev:Event):Void {
+		if (Math.abs(targetRootScaleX - 1.0) <= 0.001 && Math.abs(targetRootScaleY - 1.0) <= 0.001) {
+			return;
 		}
+		if (!pendingFullTextNormalize) {
+			var targetObj:DisplayObject = ev != null ? Std.downcast(ev.target, DisplayObject) : null;
+			if (targetObj != null && pendingTextNodes.length < 32) {
+				pendingTextNodes.push(targetObj);
+			} else {
+				pendingFullTextNormalize = true;
+				pendingTextNodes.resize(0);
+			}
+		}
+		scheduleTextNormalize(false);
 	}
 
-	function scheduleTextNormalize():Void {
+	function scheduleTextNormalize(fullTree:Bool = true):Void {
+		if (fullTree) {
+			pendingFullTextNormalize = true;
+			pendingTextNodes.resize(0);
+		}
 		if (textNormalizeScheduled || stage == null) {
 			return;
 		}
@@ -2494,9 +2521,22 @@ class DisplayScaleManager {
 		if (stage != null) {
 			stage.removeEventListener(Event.ENTER_FRAME, onFlushTextNormalize);
 		}
-		if (facade != null && facade.scalingRoot != null) {
-			normalizeTextOffsetsInTree(facade.scalingRoot);
+		var doFull = pendingFullTextNormalize;
+		pendingFullTextNormalize = false;
+		if (doFull) {
+			pendingTextNodes.resize(0);
+			if (facade != null && facade.scalingRoot != null) {
+				normalizeTextOffsetsInTree(facade.scalingRoot);
+			}
+			return;
 		}
+		for (i in 0...pendingTextNodes.length) {
+			var node = pendingTextNodes[i];
+			if (node != null && node.stage != null) {
+				normalizeTextOffsetsInTree(node);
+			}
+		}
+		pendingTextNodes.resize(0);
 	}
 
 	// OpenFL DisplayObjectRenderer subtracts unscaled TextField.__offsetX/__offsetY when rendering filtered TextFields,
@@ -2553,6 +2593,8 @@ class DisplayScaleManager {
 		}
 		hookedScalingRoot = null;
 		textAddedHooked = false;
+		pendingTextNodes.resize(0);
+		pendingFullTextNormalize = false;
 		if (stateWatchTask != null) {
 			stateWatchTask.destroy();
 			stateWatchTask = null;

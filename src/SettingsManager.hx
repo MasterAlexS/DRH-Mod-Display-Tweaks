@@ -1256,7 +1256,9 @@ class SettingsManager {
 	}
 
 	function onPopupLayerAdded(_:Event):Void {
-		ensureResetHook();
+		if (findOpenSettingsPopup() != null) {
+			ensureResetHook();
+		}
 		scheduleChoiceValueFit();
 	}
 
@@ -1529,8 +1531,6 @@ class SettingsManager {
 					if (defId == lastChangedSettingId) {
 						targetRow = r;
 						break;
-					} else if (lastChangedSettingId == GAME_VIEW_OPTION_ID && defId == GAME_VIEW_OPTION_ID) {
-						fallbackRow = r;
 					} else if (fallbackRow == null && defId == GAME_UPSCALER_ID) {
 						fallbackRow = r;
 					}
@@ -1572,11 +1572,35 @@ class SettingsManager {
 		fitChoiceValueLabels();
 	}
 
+	function pruneDetachedChoiceLabels():Void {
+		var dead:Array<TextField> = null;
+		for (tf in choiceValueBase.keys()) {
+			if (tf == null || tf.stage == null) {
+				if (dead == null) {
+					dead = [];
+				}
+				dead.push(tf);
+			}
+		}
+		if (dead != null) {
+			for (tf in dead) {
+				choiceValueBase.remove(tf);
+			}
+		}
+	}
+
 	function fitChoiceValueLabels():Void {
-		if (popupLayer != null) {
+		pruneDetachedChoiceLabels();
+		var popup = findOpenSettingsPopup();
+		if (popup == null) {
+			return;
+		}
+		ensureResetHook();
+		var popupDisp:Dynamic = Reflect.field(popup, "mPopup");
+		if (popupDisp != null && Std.isOfType(popupDisp, DisplayObject)) {
+			fitChoiceValueLabelsInTree(cast popupDisp);
+		} else if (popupLayer != null) {
 			fitChoiceValueLabelsInTree(popupLayer);
-		} else if (hookedPopup != null && Std.isOfType(hookedPopup, DisplayObject)) {
-			fitChoiceValueLabelsInTree(cast hookedPopup);
 		}
 	}
 
